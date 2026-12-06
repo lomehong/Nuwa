@@ -234,7 +234,7 @@ pub async fn run_serve(args: Vec<String>) -> anyhow::Result<()> {
         shanhaijing::Store::open(&db_path)
             .with_context(|| format!("open db {}", db_path.display()))?,
     );
-    let (state, event_days, sync_interval) = startup_state(
+    let (state, event_days, sync_interval, recovery_window_days) = startup_state(
         Arc::clone(&store),
         db_path,
         &environment,
@@ -253,7 +253,7 @@ pub async fn run_serve(args: Vec<String>) -> anyhow::Result<()> {
         .or_else(|| environment.get("GITHUB_TOKEN"))
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty());
-    spawn_reconciler(Arc::clone(&store), sync_token, sync_interval);
+    spawn_reconciler(Arc::clone(&store), sync_token, sync_interval, recovery_window_days);
     spawn_heartbeat_monitor(Arc::clone(&store));
     crate::ci_watch::spawn(Arc::clone(&store));
     let ingest_token = Arc::clone(&state.ingest_token);
@@ -299,7 +299,7 @@ fn startup_state(
     environment: &std::collections::BTreeMap<String, String>,
     process_instance_id: String,
     started_at_ms: i64,
-) -> (AppState, u32, std::time::Duration) {
+) -> (AppState, u32, std::time::Duration, i64) {
     use crate::api::common::{
         DEFAULT_STUCK_FLOOR_SECS, STUCK_FLOOR_MAX_SECS, STUCK_FLOOR_MIN_SECS,
     };
@@ -317,6 +317,10 @@ fn startup_state(
     let tokens = serve_tokens(environment);
     let ttl_ms = session_ttl_ms(raw("NUWA_SESSION_TTL_SECS"));
     let sync_interval = sync_interval_from_secs(raw("NUWA_SYNC_INTERVAL"));
+    let recovery_window_days = raw("NUWA_RECOVERY_WINDOW_DAYS")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .map(|days| days.clamp(1, 90))
+        .unwrap_or(7);
     let event_days = retention_days_from_env(raw("NUWA_EVENT_RETENTION_DAYS"));
     let stuck_secs = raw("NUWA_STUCK_AFTER_SECS")
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -353,6 +357,11 @@ fn startup_state(
             "NUWA_SYNC_INTERVAL",
             Some(sync_interval.as_secs().to_string()),
             raw("NUWA_SYNC_INTERVAL").is_some_and(|v| v.parse::<u64>().is_ok()),
+        ),
+        (
+            "NUWA_RECOVERY_WINDOW_DAYS",
+            Some(recovery_window_days.to_string()),
+            raw("NUWA_RECOVERY_WINDOW_DAYS").is_some_and(|v| v.trim().parse::<i64>().is_ok()),
         ),
         (
             "NUWA_EVENT_RETENTION_DAYS",
@@ -421,7 +430,7 @@ fn startup_state(
         serve_unit,
         runner_units,
     };
-    (state, event_days, sync_interval)
+    (state, event_days, sync_interval, recovery_window_days)
 }
 
 /// The two server credentials.
@@ -543,6 +552,7 @@ fn spawn_reconciler(
     store: Arc<shanhaijing::Store>,
     token: Option<String>,
     period: std::time::Duration,
+    recovery_window_days: i64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(period);
@@ -567,6 +577,16 @@ fn spawn_reconciler(
                                 line,
                             ));
                         }
+                    }
+                    if let Err(error) =
+                        crate::release_link::reconcile(&store, &token, now_ms(), recovery_window_days).await
+                    {
+                        crate::webhook::emit(crate::webhook::WebhookEvent::new(
+                            "sync_error",
+                            None,
+                            None,
+                            format!("recovery reconcile failed: {error:#}"),
+                        ));
                     }
                 }
                 Err(error) => {
@@ -797,7 +817,7 @@ mod tests {
         if let Some(token) = ui_token {
             environment.insert("NUWA_UI_TOKEN".into(), token.into());
         }
-        let (state, _, _) = startup_state(
+        let (state, _, _, _) = startup_state(
             store,
             db_path,
             &environment,
@@ -844,7 +864,7 @@ mod tests {
                 "synthetic-signing-credential".into(),
             ),
         ]);
-        let (state, event_days, sync_interval) = startup_state(
+        let (state, event_days, sync_interval, _recovery_days) = startup_state(
             store,
             db_path,
             &environment,
@@ -926,7 +946,7 @@ mod tests {
         ] {
             environment.insert(key.into(), raw.into());
         }
-        let (state, days, sync_interval) = startup_state(
+        let (state, days, sync_interval, recovery_days) = startup_state(
             store,
             db_path,
             &environment,
@@ -936,6 +956,7 @@ mod tests {
         for (key, expected) in [
             ("NUWA_SESSION_TTL_SECS", "86400"),
             ("NUWA_SYNC_INTERVAL", "600"),
+            ("NUWA_RECOVERY_WINDOW_DAYS", "7"),
             ("NUWA_EVENT_RETENTION_DAYS", "90"),
             ("NUWA_STUCK_AFTER_SECS", "300"),
             ("NUWA_COOKIE_SECURE", "auto"),
@@ -951,6 +972,7 @@ mod tests {
         }
         assert_eq!(days, 90);
         assert_eq!(sync_interval.as_secs(), 600);
+        assert_eq!(recovery_days, 7);
         assert!(!state.cookie_secure);
         assert!(!state.cookie_secure_never);
         assert!(state.startup_config.values["NUWA_WEBHOOK_EVENTS"]
@@ -1114,7 +1136,7 @@ mod tests {
             "NUWA_ENV_FILE".into(),
             dir.path().join("nuwa.env").display().to_string(),
         )]);
-        let (state, _, _) = startup_state(
+        let (state, _, _, _) = startup_state(
             Arc::clone(&store),
             db_path,
             &environment,

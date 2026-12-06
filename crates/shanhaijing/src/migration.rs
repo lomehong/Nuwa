@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::{ShanError, ShanResult};
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 16;
 
 pub fn apply(conn: &mut Connection) -> ShanResult<()> {
     // Reject a newer database before even changing its journal mode or schema.
@@ -114,6 +114,18 @@ pub fn apply(conn: &mut Connection) -> ShanResult<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         migrate_v14(&tx)?;
         tx.pragma_update(None, "user_version", 14)?;
+        tx.commit()?;
+    }
+    if version < 15 {
+        let tx = conn.transaction()?;
+        migrate_v15(&tx)?;
+        tx.pragma_update(None, "user_version", 15)?;
+        tx.commit()?;
+    }
+    if version < 16 {
+        let tx = conn.transaction()?;
+        migrate_v16(&tx)?;
+        tx.pragma_update(None, "user_version", 16)?;
         tx.commit()?;
     }
     Ok(())
@@ -594,6 +606,46 @@ fn migrate_v14(conn: &Connection) -> ShanResult<()> {
     Ok(())
 }
 
+/// v15: 按问题单的可信验证材料——已脱敏、已密封的 EvidencePack JSON。
+fn migrate_v15(conn: &Connection) -> ShanResult<()> {
+    add_column_if_missing(conn, "runs", "evidence_json", "TEXT")
+}
+
+/// v16: `signal_observations.disposition` gains `pre_deploy`（可证未部署复发）。
+/// SQLite 无法修改 CHECK 约束，按标准方式重建表并保留全部历史行与索引。
+fn migrate_v16(conn: &Connection) -> ShanResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE signal_observations_v16 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT NOT NULL,
+            received_at_ms INTEGER NOT NULL,
+            observed_at_ms INTEGER,
+            environment TEXT,
+            release_sha TEXT,
+            source_event_id TEXT,
+            trusted_source TEXT,
+            time_status TEXT NOT NULL CHECK(time_status IN
+                ('missing','invalid','future','untrusted','trusted')),
+            disposition TEXT NOT NULL CHECK(disposition IN
+                ('new','deduped','cooldown','muted','regression','delayed','duplicate','pre_deploy')),
+            duplicate_of INTEGER
+         );
+         INSERT INTO signal_observations_v16
+            SELECT id,fingerprint,received_at_ms,observed_at_ms,environment,release_sha,
+                source_event_id,trusted_source,time_status,disposition,duplicate_of
+            FROM signal_observations;
+         DROP TABLE signal_observations;
+         ALTER TABLE signal_observations_v16 RENAME TO signal_observations;
+         CREATE INDEX idx_signal_observations_issue
+            ON signal_observations(fingerprint, received_at_ms DESC, id DESC);
+         CREATE INDEX idx_signal_observations_source
+            ON signal_observations(fingerprint, trusted_source, source_event_id);
+         CREATE INDEX idx_signal_observations_received
+            ON signal_observations(received_at_ms);",
+    )?;
+    Ok(())
+}
+
 fn add_column_if_missing(
     conn: &Connection,
     table: &str,
@@ -1019,12 +1071,22 @@ mod tests {
         "repair_memory_evidence",
     ];
 
+    /// Historical `runs` projection: `SELECT *` would pick up post-v11 columns
+    /// (v15 `evidence_json`) and break the value-for-value comparison.
+    const HISTORICAL_RUN_COLUMNS: &str =
+        "id,harness_run_id,fingerprint,runner_id,repo,started_at,finished_at,phase,outcome,
+         ci_verdict,turns,tokens_uncached,tokens_cached,provider,model,root_cause,change_stat,
+         branch,commit_sha,pr_url,pr_opened_at,verification_ok,verification_detail,session_dir,
+         error,compactions,context_window,messages";
+
     /// Compare every historical value, not just counts or the new columns.
     fn v11_rows(conn: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
         let projection = if table == "runners" {
             "id,repo,host,pid,started_at,heartbeat_at,status,current_fingerprint,
              phase,provider,model,daily_pr_limit,repo_path,service_unit,config_json,
              last_error,progress_at,instance_id,lease_until"
+        } else if table == "runs" {
+            HISTORICAL_RUN_COLUMNS
         } else {
             "*"
         };
@@ -1142,8 +1204,13 @@ mod tests {
             .copied()
             .chain(["config_saved"])
             .map(|table| {
+                let projection = if table == "runs" {
+                    HISTORICAL_RUN_COLUMNS
+                } else {
+                    "*"
+                };
                 let mut stmt = conn
-                    .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                    .prepare(&format!("SELECT {projection} FROM {table} ORDER BY rowid"))
                     .expect("snapshot statement");
                 let columns = stmt.column_count();
                 stmt.query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
@@ -1274,6 +1341,107 @@ mod tests {
         let mut rows = v12_rows(conn);
         rows.push(v11_rows(conn, "signal_observations"));
         rows
+    }
+
+    fn evidence_signal() -> crate::Signal {
+        crate::Signal {
+            repo: "acme/app".into(),
+            language: "go".into(),
+            title: "evidence pack".into(),
+            severity: "medium".into(),
+            message: None,
+            stack_trace: "boom".into(),
+            log_window: Vec::new(),
+            observed_at: None,
+            environment: None,
+            release_sha: None,
+            source_event_id: None,
+        }
+    }
+
+    #[test]
+    fn v14_database_gains_evidence_json_on_upgrade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v14-evidence.db");
+        drop(Store::open(&path).expect("v15 baseline"));
+        {
+            // 真实 v14 形态：去掉 v15 列并回拨版本号。
+            let conn = Connection::open(&path).expect("fixture");
+            conn.execute_batch(
+                "ALTER TABLE runs DROP COLUMN evidence_json;
+                 PRAGMA user_version=14;",
+            )
+            .expect("rewind to v14");
+            assert!(!column_exists(&conn, "runs", "evidence_json"));
+        }
+        let store = Store::open(&path).expect("upgrade");
+        store.report_signal(&evidence_signal(), 1).expect("signal");
+        let fp = store
+            .ready_issue(1)
+            .expect("ready")
+            .expect("issue")
+            .fingerprint;
+        store
+            .start_run(&crate::RunStart {
+                id: "run-ev".into(),
+                fingerprint: fp,
+                runner_id: "r".into(),
+                repo: "acme/app".into(),
+                started_at: 1,
+                provider: None,
+                model: None,
+            })
+            .expect("start run");
+        store
+            .update_run(
+                "run-ev",
+                &crate::RunUpdate {
+                    evidence_json: Some("{\"schema_version\":1}".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("persist evidence");
+        let row = store.run_by_id("run-ev").expect("query").expect("row");
+        assert_eq!(row.evidence_json.as_deref(), Some("{\"schema_version\":1}"));
+        let conn = Connection::open(&path).expect("reopen");
+        assert!(column_exists(&conn, "runs", "evidence_json"));
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn fresh_database_has_evidence_json_roundtrip() {
+        let store = Store::open(":memory:").expect("store");
+        store.report_signal(&evidence_signal(), 1).expect("signal");
+        let fp = store
+            .ready_issue(1)
+            .expect("ready")
+            .expect("issue")
+            .fingerprint;
+        store
+            .start_run(&crate::RunStart {
+                id: "run-ev2".into(),
+                fingerprint: fp,
+                runner_id: "r".into(),
+                repo: "acme/app".into(),
+                started_at: 1,
+                provider: None,
+                model: None,
+            })
+            .expect("start");
+        store
+            .update_run(
+                "run-ev2",
+                &crate::RunUpdate {
+                    evidence_json: Some("{}".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update");
+        let row = store.run_by_id("run-ev2").expect("q").expect("row");
+        assert_eq!(row.evidence_json.as_deref(), Some("{}"));
     }
 
     #[test]

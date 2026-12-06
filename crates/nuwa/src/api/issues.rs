@@ -12,8 +12,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::api::common::{
-    attention_kind, issue_is_stuck, non_empty, parse_flag, parse_page_number, runner_intervals,
-    PageMeta, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, STATES,
+    attention_kind, delivery_blocked_index, issue_is_stuck, non_empty, parse_flag,
+    parse_page_number, runner_intervals, PageMeta, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, STATES,
 };
 use crate::api::ApiError;
 use crate::serve::AppState;
@@ -371,10 +371,57 @@ pub struct RunDto {
     pub verification_ok: Option<bool>,
     pub verification_detail: Option<String>,
     pub error: Option<String>,
+    /// 可信验证材料摘要（无材料的历史 run 为 null）。
+    pub evidence: Option<EvidenceSummaryDto>,
+}
+
+/// 证据包摘要：由 run.evidence_json 解析；坏数据按“无材料”处理，不报错。
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+pub struct EvidenceSummaryDto {
+    pub run_id: String,
+    #[serde(rename = "started_at_ms")]
+    pub started_at: i64,
+    pub mode: String,
+    pub trust_level: String,
+    pub passed: bool,
+    pub reason: Option<String>,
+    pub sha256: String,
+    pub inputs_pin: String,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+pub struct EvidenceIndexEntryDto {
+    pub run_id: String,
+    #[serde(rename = "started_at_ms")]
+    pub started_at: i64,
+    pub evidence: Option<EvidenceSummaryDto>,
+}
+
+fn evidence_summary(run: &RunRow) -> Option<EvidenceSummaryDto> {
+    let value: serde_json::Value =
+        serde_json::from_str(run.evidence_json.as_deref()?).ok()?;
+    Some(EvidenceSummaryDto {
+        run_id: run.id.clone(),
+        started_at: run.started_at,
+        mode: value["mode"].as_str().unwrap_or_default().to_string(),
+        trust_level: value["trust"]["level"].as_str().unwrap_or_default().to_string(),
+        passed: value["verdict"]["passed"].as_bool().unwrap_or(false),
+        reason: value["verdict"]["reason"].as_str().map(str::to_string),
+        sha256: value["sha256"].as_str().unwrap_or_default().to_string(),
+        inputs_pin: value["pins"]["inputs_pin"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    })
 }
 
 impl From<RunRow> for RunDto {
     fn from(run: RunRow) -> Self {
+        let evidence = evidence_summary(&run);
         Self {
             id: run.id,
             started_at: run.started_at,
@@ -399,6 +446,7 @@ impl From<RunRow> for RunDto {
             verification_ok: run.verification_ok,
             verification_detail: run.verification_detail,
             error: run.error,
+            evidence,
         }
     }
 }
@@ -457,6 +505,7 @@ fn build_list(store: &Store, params: &ListParams, now: i64) -> ShanResult<IssueL
     // (R25): fine for the single-owner scale, revisit if the store grows.
     let runners = store.list_runners()?;
     let intervals = runner_intervals(&runners);
+    let blocked = delivery_blocked_index(store)?;
     let mut items = Vec::new();
     for issue in store.list_issues()? {
         if !params.matches(&issue) {
@@ -466,7 +515,16 @@ fn build_list(store: &Store, params: &ListParams, now: i64) -> ShanResult<IssueL
         if params.stuck && !stuck {
             continue;
         }
-        if params.attention && attention_kind(store, &issue, stuck, now)?.is_none() {
+        if params.attention
+            && attention_kind(
+                store,
+                &issue,
+                stuck,
+                blocked.get(&(issue.repo.clone(), issue.fingerprint.clone())).copied(),
+                now,
+            )?
+            .is_none()
+        {
             continue;
         }
         items.push(IssueListItem { issue, stuck });
@@ -554,6 +612,73 @@ pub async fn detail(State(state): State<AppState>, Path(fingerprint): Path<Strin
     }
 }
 
+pub async fn evidence_index(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+) -> Response {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || -> ShanResult<Option<Vec<EvidenceIndexEntryDto>>> {
+        if store.get(&fingerprint)?.is_none() {
+            return Ok(None);
+        }
+        let runs = store.runs_for(&fingerprint, RUNS_LIMIT)?;
+        Ok(Some(
+            runs.into_iter()
+                .map(|run| EvidenceIndexEntryDto {
+                    run_id: run.id.clone(),
+                    started_at: run.started_at,
+                    evidence: evidence_summary(&run),
+                })
+                .collect(),
+        ))
+    })
+    .await
+    {
+        Ok(Ok(Some(entries))) => Json(entries).into_response(),
+        Ok(Ok(None)) => ApiError::not_found("issue not found").into_response(),
+        Ok(Err(error)) => {
+            eprintln!("issue evidence: store read failed: {error}");
+            internal_error()
+        }
+        Err(error) => {
+            eprintln!("issue evidence: blocking task failed: {error}");
+            internal_error()
+        }
+    }
+}
+
+pub async fn evidence_detail(
+    State(state): State<AppState>,
+    Path((fingerprint, run_id)): Path<(String, String)>,
+) -> Response {
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || -> ShanResult<Option<serde_json::Value>> {
+        let Some(run) = store.run_by_id(&run_id)? else {
+            return Ok(None);
+        };
+        if run.fingerprint != fingerprint {
+            return Ok(None);
+        }
+        Ok(run
+            .evidence_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok()))
+    })
+    .await
+    {
+        Ok(Ok(Some(pack))) => Json(pack).into_response(),
+        Ok(Ok(None)) => ApiError::not_found("evidence not found").into_response(),
+        Ok(Err(error)) => {
+            eprintln!("issue evidence detail: store read failed: {error}");
+            internal_error()
+        }
+        Err(error) => {
+            eprintln!("issue evidence detail: blocking task failed: {error}");
+            internal_error()
+        }
+    }
+}
+
 fn build_detail(
     store: &Store,
     fingerprint: &str,
@@ -574,11 +699,35 @@ fn build_detail(
     let runners = store.list_runners()?;
     let intervals = runner_intervals(&runners);
     let stuck = issue_is_stuck(store, &issue, &intervals, now)?;
-    let timeline = store
+    let timeline: Vec<TimelineItem> = store
         .events_for(fingerprint, TIMELINE_LIMIT)?
         .into_iter()
         .map(TimelineItem::from)
         .collect();
+    // 部署/恢复状态只从持久事件证据派生；无事件保持 unknown。
+    let mut deployment_status = "unknown";
+    let mut recovered = false;
+    for item in &timeline {
+        match item.kind.as_str() {
+            "deployment" if item.detail.starts_with("fix_not_deployed") => {
+                deployment_status = "not_deployed";
+            }
+            "deployment" if item.detail.starts_with("fix_deployed") => {
+                if deployment_status == "unknown" {
+                    deployment_status = "deployed";
+                }
+            }
+            "recovery" if item.detail.starts_with("recovered") => recovered = true,
+            _ => {}
+        }
+    }
+    let recovery_status = if recovered {
+        "recovered"
+    } else if deployment_status == "deployed" || deployment_status == "not_deployed" {
+        "observing"
+    } else {
+        "unknown"
+    };
     let observations = store
         .observations_for(fingerprint, OBSERVATIONS_LIMIT)?
         .into_iter()
@@ -604,10 +753,10 @@ fn build_detail(
         issue: IssueListItem { issue, stuck },
         timeline,
         observations,
-        // No deployment/health evidence integration exists. Neither a merge,
-        // green CI nor a collector's release claim can fill these in.
-        deployment_status: "unknown".to_string(),
-        recovery_status: "unknown".to_string(),
+        // Deployment/recovery are derived from persisted reconcile events only;
+        // a merge, green CI or a collector's release claim alone fills neither.
+        deployment_status: deployment_status.to_string(),
+        recovery_status: recovery_status.to_string(),
         runs,
         similar: SimilarIssues {
             count: usize::try_from(similar_count).unwrap_or(usize::MAX),
@@ -998,6 +1147,38 @@ mod tests {
                 })
                 .expect("start detail run");
         }
+        let evidence_pack = serde_json::json!({
+            "schema_version": 1,
+            "issue": {
+                "fingerprint": detail.clone(),
+                "title": "detail crash",
+                "language": "go",
+                "severity": "high",
+                "occurrences": 1
+            },
+            "repo": APP,
+            "run_id": "run-10",
+            "mode": "owner_trusted",
+            "trust": {
+                "level": "owner_trusted",
+                "owner_config_sha256": null,
+                "manifest_sha256": null,
+                "oracle_base_exit": 1,
+                "oracle_candidate_exit": 0
+            },
+            "pins": {
+                "base_sha": "base-sha",
+                "candidate_tree": "candidate-tree",
+                "commit_sha": "deadbeef",
+                "inputs_pin": "owner_manifest"
+            },
+            "checks": {},
+            "diff": {},
+            "verdict": {"passed": true, "reason": null},
+            "delivery": null,
+            "sha256": "a".repeat(64),
+            "truncated": false
+        });
         store
             .update_run(
                 "run-10",
@@ -1016,6 +1197,7 @@ mod tests {
                     pr_opened_at: Some(now - 2_000),
                     ci_verdict: Some("success".to_string()),
                     session_dir: Some("sessions/run-10".to_string()),
+                    evidence_json: Some(evidence_pack.to_string()),
                     ..Default::default()
                 },
             )
@@ -1487,6 +1669,128 @@ mod tests {
     }
 
     // ---- detail ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn evidence_index_and_detail_expose_the_pack() {
+        let (_dir, app, seed) = seeded_app();
+
+        let response = get(&app, &format!("/api/v1/issues/{}/evidence", seed.detail)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_api_headers(&response);
+        let value = json_body(response).await;
+        let entries = value.as_array().expect("entries");
+        assert_eq!(entries.len(), 10);
+        assert_eq!(entries[0]["run_id"].as_str(), Some("run-10"));
+        assert_eq!(
+            entries[0]["evidence"]["trust_level"].as_str(),
+            Some("owner_trusted")
+        );
+        assert_eq!(entries[0]["evidence"]["passed"].as_bool(), Some(true));
+        assert_eq!(
+            entries[0]["evidence"]["sha256"].as_str(),
+            Some("a".repeat(64).as_str())
+        );
+        assert!(
+            entries.iter().any(|entry| entry["evidence"].is_null()),
+            "runs without a pack keep a null summary"
+        );
+
+        let detail = get(&app, &format!("/api/v1/issues/{}", seed.detail)).await;
+        let body = json_body(detail).await;
+        assert_eq!(
+            body["runs"][0]["evidence"]["inputs_pin"].as_str(),
+            Some("owner_manifest")
+        );
+
+        let full = get(
+            &app,
+            &format!("/api/v1/issues/{}/runs/run-10/evidence", seed.detail),
+        )
+        .await;
+        assert_eq!(full.status(), StatusCode::OK);
+        let pack = json_body(full).await;
+        assert_eq!(pack["schema_version"].as_u64(), Some(1));
+        assert_eq!(pack["mode"].as_str(), Some("owner_trusted"));
+    }
+
+    #[tokio::test]
+    async fn evidence_endpoints_404_for_missing_or_foreign_runs() {
+        let (_dir, app, seed) = seeded_app();
+
+        let missing = get(
+            &app,
+            &format!("/api/v1/issues/{}/runs/run-none/evidence", seed.detail),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // run-10 属于 detail 指纹；换一个指纹查询必须 404。
+        let foreign = get(
+            &app,
+            &format!("/api/v1/issues/{}/runs/run-10/evidence", seed.rejected),
+        )
+        .await;
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+        let unknown = get(&app, "/api/v1/issues/nope/evidence").await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+
+    #[tokio::test]
+    async fn deployment_and_recovery_status_follow_event_evidence() {
+        // deployed（窗口未满）→ observing
+        let (dir, state) = test_state();
+        let first = seed(&state.store);
+        state
+            .store
+            .record_event(
+                &first.detail,
+                crate::now_ms(),
+                Some(APP),
+                "system",
+                "deployment",
+                "fix_deployed env=prod release=aaaa fix=bbbb",
+            )
+            .expect("deployment event");
+        let app = build_app(state);
+        let value = json_body(get(&app, &format!("/api/v1/issues/{}", first.detail)).await).await;
+        assert_eq!(value["deployment_status"].as_str(), Some("deployed"));
+        assert_eq!(value["recovery_status"].as_str(), Some("observing"));
+        drop(dir);
+
+        // recovered 事件 → recovered；not_deployed 事件优先 → not_deployed
+        let (dir, state) = test_state();
+        let seed = seed(&state.store);
+        for (fp, kind, detail) in [
+            (&seed.detail, "deployment", "fix_deployed env=prod release=aaaa fix=bbbb"),
+            (&seed.detail, "recovery", "recovered window=7d envs=prod:aaaa@1 fix=bbbb sha256=cc"),
+        ] {
+            state
+                .store
+                .record_event(fp, crate::now_ms(), Some(APP), "system", kind, detail)
+                .expect("event");
+        }
+        let other = seed.rejected.clone();
+        state
+            .store
+            .record_event(
+                &other,
+                crate::now_ms(),
+                Some(APP),
+                "system",
+                "deployment",
+                "fix_not_deployed env=staging release=older fix=bbbb",
+            )
+            .expect("not deployed event");
+        let app = build_app(state);
+        let value = json_body(get(&app, &format!("/api/v1/issues/{}", seed.detail)).await).await;
+        assert_eq!(value["recovery_status"].as_str(), Some("recovered"));
+        let other_value =
+            json_body(get(&app, &format!("/api/v1/issues/{other}")).await).await;
+        assert_eq!(other_value["deployment_status"].as_str(), Some("not_deployed"));
+        drop(dir);
+    }
 
     #[tokio::test]
     async fn detail_returns_issue_stack_timeline_runs_and_similar() {

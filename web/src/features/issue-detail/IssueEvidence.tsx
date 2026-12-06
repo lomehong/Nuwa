@@ -20,9 +20,49 @@ interface IssueEvidenceProps {
   run: RunDto | undefined;
   /** 1-based attempt index of `run` within the issue's recent runs; 0 hides it. */
   attempt?: number;
+  /** Issue fingerprint for the evidence-pack download link. */
+  fingerprint?: string;
 }
 
-function VerificationBlock({ run }: { run: RunDto }) {
+function EvidencePackRow({ run, fingerprint }: { run: RunDto; fingerprint?: string }) {
+  const evidence = run.evidence;
+  if (!evidence) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <Badge
+        variant={evidence.trust_level === "owner_trusted" ? "success" : "neutral"}
+        title={`输入锚定：${evidence.inputs_pin}`}
+      >
+        {evidence.trust_level}
+      </Badge>
+      <Badge variant={evidence.passed ? "success" : "danger"}>
+        {evidence.passed
+          ? "通过"
+          : `拒绝${evidence.reason ? `：${evidence.reason}` : ""}`}
+      </Badge>
+      <span className="font-mono text-caption text-text-muted" title={evidence.sha256}>
+        {evidence.sha256.slice(0, 12)}…
+      </span>
+      <CopyButton
+        value={evidence.sha256}
+        label="复制证据哈希"
+        toastTitle="已复制证据哈希"
+        text="复制"
+      />
+      {fingerprint ? (
+        <a
+          className="text-caption underline"
+          href={`/api/v1/issues/${encodeURIComponent(fingerprint)}/runs/${encodeURIComponent(run.id)}/evidence`}
+          download={`evidence-${run.id}.json`}
+        >
+          下载证据包
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
+function VerificationBlock({ run, fingerprint }: { run: RunDto; fingerprint?: string }) {
   const status =
     run.verification_ok === null
       ? "未记录结果"
@@ -46,6 +86,7 @@ function VerificationBlock({ run }: { run: RunDto }) {
           <span className="text-caption break-words text-danger">{run.error}</span>
         ) : null}
       </div>
+      <EvidencePackRow run={run} fingerprint={fingerprint} />
       {detail ? (
         <details className="group mt-2 rounded-card border border-border bg-surface">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-caption font-medium text-text-secondary transition-colors hover:text-text pointer-fine:min-h-9 [&::-webkit-details-marker]:hidden">
@@ -122,7 +163,7 @@ function BranchCommitBlock({ run }: { run: RunDto }) {
  * single audit view because all four fields are needed together to judge a
  * repair; each block keeps its own heading for navigation.
  */
-export function IssueEvidence({ run, attempt = 0 }: IssueEvidenceProps) {
+export function IssueEvidence({ run, attempt = 0, fingerprint }: IssueEvidenceProps) {
   return (
     <IssueSection
       id="issue-evidence"
@@ -181,7 +222,7 @@ export function IssueEvidence({ run, attempt = 0 }: IssueEvidenceProps) {
                 )}
               </div>
 
-              <VerificationBlock run={run} />
+              <VerificationBlock run={run} fingerprint={fingerprint} />
 
               <div className="min-w-0">
                 <h5 className="text-caption font-medium text-text-muted">CI</h5>

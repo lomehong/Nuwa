@@ -202,6 +202,7 @@ export function makeRun(overrides: Partial<RunDto> = {}): RunDto {
     verification_ok: true,
     verification_detail: "go test ./... ok",
     error: null,
+    evidence: null,
     ...overrides,
   };
 }
@@ -434,6 +435,7 @@ export function makeProject(overrides: Partial<ProjectSummary> = {}): ProjectSum
     prs_today: 0,
     pr_slots_today: 0,
     pr_limit: 0,
+    pending_deliveries: 0,
     ci_green: 0,
     ci_red: 0,
     reports_24h: 0,

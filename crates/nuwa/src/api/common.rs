@@ -132,25 +132,56 @@ const REASON_CI_RED: (&str, &str) = ("ci_red", "CI 红灯，PR 已关闭");
 const REASON_PR_CLOSED: (&str, &str) = ("pr_closed", "PR 未合并被关闭");
 const REASON_STUCK: (&str, &str) = ("stuck", "疑似卡单，runner 心跳已过期");
 const REASON_CI_TIMEOUT: (&str, &str) = ("ci_timeout", "CI 超时，需要人工查看");
+const REASON_DELIVERY_BLOCKED: (&str, &str) = (
+    "delivery_blocked",
+    "交付未决阻塞本仓库领取新工作，请用 nuwa recover --list 核查",
+);
 
-/// The shared "needs attention" set: escalated, stuck, rejected, or pr_open
-/// with a `ci_timeout` event in the last 24h (docs/09 §9.2).
+/// How long an unfinished delivery must age before it becomes an attention
+/// item. Automatic reconciliation retries every loop; this threshold only
+/// decides when the owner is asked to look.
+pub(crate) const DELIVERY_BLOCKED_AFTER_MS: i64 = 30 * 60_000;
+
+/// True when a pending delivery should be shown as a blocker for this issue.
+/// Terminal states keep delivery evidence in the database but are not "open
+/// work waiting for a human".
+pub(crate) fn delivery_blocked(oldest_created_at: Option<i64>, state: &str, now: i64) -> bool {
+    matches!(oldest_created_at, Some(created) if now.saturating_sub(created) >= DELIVERY_BLOCKED_AFTER_MS)
+        && !matches!(state, "merged" | "ignored")
+}
+
+/// (repo, fingerprint) → oldest pending delivery for the attention builders.
+pub(crate) fn delivery_blocked_index(
+    store: &Store,
+) -> ShanResult<std::collections::BTreeMap<(String, String), i64>> {
+    Ok(store
+        .pending_delivery_summaries()?
+        .into_iter()
+        .map(|summary| ((summary.repo, summary.fingerprint), summary.oldest_created_at))
+        .collect())
+}
+
+/// The shared "needs attention" set: escalated, delivery-blocked, stuck,
+/// rejected, or pr_open with a `ci_timeout` event in the last 24h (docs/09 §9.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttentionKind {
     Escalated,
+    DeliveryBlocked,
     Stuck,
     Rejected,
     CiTimeout,
 }
 
 impl AttentionKind {
-    /// Overview attention order: escalated > stuck > rejected > ci_timeout.
+    /// Overview attention order:
+    /// escalated > delivery_blocked > stuck > rejected > ci_timeout.
     pub(crate) fn rank(self) -> u8 {
         match self {
             Self::Escalated => 0,
-            Self::Stuck => 1,
-            Self::Rejected => 2,
-            Self::CiTimeout => 3,
+            Self::DeliveryBlocked => 1,
+            Self::Stuck => 2,
+            Self::Rejected => 3,
+            Self::CiTimeout => 4,
         }
     }
 
@@ -171,6 +202,7 @@ impl AttentionKind {
                     .unwrap_or_default();
                 reason_for_detail(&detail, &issue.state)
             }
+            Self::DeliveryBlocked => REASON_DELIVERY_BLOCKED,
             Self::Stuck => REASON_STUCK,
             Self::CiTimeout => REASON_CI_TIMEOUT,
         })
@@ -184,10 +216,14 @@ pub(crate) fn attention_kind(
     store: &Store,
     issue: &IssueRow,
     stuck: bool,
+    delivery_blocked_at: Option<i64>,
     now: i64,
 ) -> ShanResult<Option<AttentionKind>> {
     Ok(match issue.state.as_str() {
         "escalated" => Some(AttentionKind::Escalated),
+        _ if delivery_blocked(delivery_blocked_at, &issue.state, now) => {
+            Some(AttentionKind::DeliveryBlocked)
+        }
         "rejected" => Some(AttentionKind::Rejected),
         "triggered" | "fixing" if stuck => Some(AttentionKind::Stuck),
         "pr_open" if ci_timeout_within_day(store, &issue.fingerprint, now)? => {
@@ -528,6 +564,26 @@ mod tests {
             reason_for_detail("PR closed without merge", "rejected"),
             REASON_PR_CLOSED
         );
+    }
+
+    #[test]
+    fn delivery_blocked_needs_age_and_a_non_terminal_state() {
+        let now = 10 * DELIVERY_BLOCKED_AFTER_MS;
+        assert!(!delivery_blocked(None, "fixing", now));
+        assert!(!delivery_blocked(Some(now - DELIVERY_BLOCKED_AFTER_MS + 1), "fixing", now));
+        assert!(delivery_blocked(Some(now - DELIVERY_BLOCKED_AFTER_MS), "fixing", now));
+        assert!(delivery_blocked(Some(0), "new", now));
+        for state in ["merged", "ignored"] {
+            assert!(!delivery_blocked(Some(0), state, now), "{state} keeps evidence but is terminal");
+        }
+    }
+
+    #[test]
+    fn delivery_blocked_outranks_stuck_but_not_escalated() {
+        assert!(AttentionKind::DeliveryBlocked.rank() < AttentionKind::Stuck.rank());
+        assert!(AttentionKind::DeliveryBlocked.rank() > AttentionKind::Escalated.rank());
+        assert!(AttentionKind::Stuck.rank() < AttentionKind::Rejected.rank());
+        assert!(AttentionKind::Rejected.rank() < AttentionKind::CiTimeout.rank());
     }
 
     #[test]

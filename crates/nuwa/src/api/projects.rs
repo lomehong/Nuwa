@@ -54,6 +54,8 @@ pub struct ProjectDto {
     /// Maximum runner-reported daily limit observed, not a central hard cap.
     /// Processes may differ; admission uses the creating process's policy.
     pub pr_limit: i64,
+    /// Unfinished deliveries currently blocking this repo's next claim.
+    pub pending_deliveries: i64,
     pub ci_green: i64,
     pub ci_red: i64,
     pub reports_24h: i64,
@@ -110,6 +112,7 @@ fn severity_rank(severity: &str) -> u8 {
 struct ProjectAccumulator {
     states: BTreeMap<String, i64>,
     attention: i64,
+    pending_deliveries: i64,
     worst_severity: Option<String>,
     worst_rank: u8,
     last_signal_ms: i64,
@@ -132,6 +135,7 @@ impl ProjectAccumulator {
                 .map(|state| ((*state).to_string(), 0))
                 .collect(),
             attention: 0,
+            pending_deliveries: 0,
             worst_severity: None,
             worst_rank: 0,
             last_signal_ms: 0,
@@ -160,6 +164,16 @@ fn build_projects(store: &Store, now: i64) -> ShanResult<ProjectsResponse> {
     let yesterday = shanhaijing::utc_day(day_start - DAY_MS);
     let signals = store.signal_counts_since_day(&yesterday)?;
     let runs = store.runs_since(now - DAY_MS)?;
+    let summaries = store.pending_delivery_summaries()?;
+    let deliveries: std::collections::BTreeMap<(String, String), i64> = summaries
+        .iter()
+        .map(|summary| {
+            (
+                (summary.repo.clone(), summary.fingerprint.clone()),
+                summary.oldest_created_at,
+            )
+        })
+        .collect();
 
     let mut projects: BTreeMap<String, ProjectAccumulator> = BTreeMap::new();
     for issue in &issues {
@@ -177,9 +191,18 @@ fn build_projects(store: &Store, now: i64) -> ShanResult<ProjectsResponse> {
             }
         }
         let stuck = issue_is_stuck(store, issue, &intervals, now)?;
-        if attention_kind(store, issue, stuck, now)?.is_some() {
+        let blocked_at = deliveries
+            .get(&(issue.repo.clone(), issue.fingerprint.clone()))
+            .copied();
+        if attention_kind(store, issue, stuck, blocked_at, now)?.is_some() {
             entry.attention += 1;
         }
+    }
+    for summary in &summaries {
+        projects
+            .entry(summary.repo.clone())
+            .or_insert_with(ProjectAccumulator::new)
+            .pending_deliveries += 1;
     }
 
     for runner in &runners {
@@ -258,6 +281,7 @@ fn build_projects(store: &Store, now: i64) -> ShanResult<ProjectsResponse> {
             prs_today: prs_today as i64,
             pr_slots_today: store.pr_slots_used(repo, day_start)?,
             pr_limit: entry.pr_limit,
+            pending_deliveries: entry.pending_deliveries,
             ci_green: entry.ci_green,
             ci_red: entry.ci_red,
             reports_24h: entry.reports_24h,

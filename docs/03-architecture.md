@@ -65,3 +65,5 @@ flowchart TB
 9. 失败收敛：issue-level 失败原子累计 attempts，未到上限回 `new` 冷却重试、到上限立即 `ignored`；provider/环境故障不计数；人工关闭 PR 不自动重试
 10. 交付幂等：推送前写 delivery intent；PR 创建结果不确定时按 head 找回已有 PR，查询不确定保留分支，不盲目删除
 11. 持续 CI：serve 单实例消费持久 `ci_watches`，重启继续；green 后继续观察重跑，已合并后转红只告警
+12. 可信验证材料：每次到达验证门的运行（成功或被拒绝）产出结构化 EvidencePack——判据、输入锚点、红绿输出、判定与 sha256；拒绝也留包，按问题单经 API/CLI/详情页导出（ADR-029）
+13. 发布关联与恢复证据：merged 复发按 release×修复提交祖先关系分类（可证未部署不回弹）；恢复=release 门+观测机会下沉默，事件即证据（ADR-030）

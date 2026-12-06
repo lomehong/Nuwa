@@ -37,4 +37,8 @@ pr_slots_today: number,
  * Maximum runner-reported daily limit observed, not a central hard cap.
  * Processes may differ; admission uses the creating process's policy.
  */
-pr_limit: number, ci_green: number, ci_red: number, reports_24h: number, tokens_24h: number, last_signal_ms: number, last_delivery_ms: number | null, last_pr_url: string | null, };
+pr_limit: number,
+/**
+ * Unfinished deliveries currently blocking this repo's next claim.
+ */
+pending_deliveries: number, ci_green: number, ci_red: number, reports_24h: number, tokens_24h: number, last_signal_ms: number, last_delivery_ms: number | null, last_pr_url: string | null, };

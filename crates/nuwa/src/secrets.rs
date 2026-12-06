@@ -30,6 +30,7 @@ pub const KNOWN_SECRET_KEYS: &[&str] = &[
     "NUWA_GITHUB_TOKEN",
     "GITHUB_TOKEN",
     "ZAI_API_KEY",
+    "GLM_API_KEY",
     "ANTHROPIC_API_KEY",
     "NUWA_UI_TOKEN",
     "NUWA_INGEST_TOKEN",
@@ -145,7 +146,11 @@ impl Secrets {
         // Consume the alias too, so both spellings are redacted and neither is
         // inherited by a child.
         let _ = take("GITHUB_TOKEN", &mut redact_values);
-        let zai_key = take("ZAI_API_KEY", &mut redact_values);
+        // `GLM_API_KEY` is the same credential under the name the user's shell
+        // exports; accept either spelling and scrub both.
+        let zai_key = take("ZAI_API_KEY", &mut redact_values)
+            .or_else(|| take("GLM_API_KEY", &mut redact_values));
+        let _ = take("GLM_API_KEY", &mut redact_values);
         let anthropic_key = take("ANTHROPIC_API_KEY", &mut redact_values);
         let _ = take("NUWA_UI_TOKEN", &mut redact_values);
         let _ = take("NUWA_INGEST_TOKEN", &mut redact_values);
@@ -470,6 +475,34 @@ mod tests {
         assert!(!vars.contains_key("ZAI_API_KEY"));
         assert!(secrets
             .redact("token ghp_abcdefghijklmnopqrstuvwx1234")
+            .contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn glm_api_key_is_accepted_as_the_zai_credential() {
+        let mut vars = vars(&[
+            ("GLM_API_KEY", "glm-secret-value-123456"),
+            ("ZAI_API_KEY", ""),
+        ]);
+        let secrets = Secrets::from_vars(&mut vars);
+        assert_eq!(secrets.zai_key.as_deref(), Some("glm-secret-value-123456"));
+        assert!(!vars.contains_key("GLM_API_KEY"));
+        assert!(secrets
+            .redact("token glm-secret-value-123456")
+            .contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn zai_api_key_wins_when_both_spellings_are_present() {
+        let mut vars = vars(&[
+            ("ZAI_API_KEY", "zai-secret-value-123456"),
+            ("GLM_API_KEY", "glm-secret-value-123456"),
+        ]);
+        let secrets = Secrets::from_vars(&mut vars);
+        assert_eq!(secrets.zai_key.as_deref(), Some("zai-secret-value-123456"));
+        assert!(!vars.contains_key("GLM_API_KEY"));
+        assert!(secrets
+            .redact("token glm-secret-value-123456")
             .contains("[REDACTED]"));
     }
 

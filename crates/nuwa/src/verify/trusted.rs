@@ -419,12 +419,61 @@ impl VerificationContext {
         self.assert_base_inputs(repo, base)?;
         // Require the delivered tree to contain unchanged tracked owner inputs.
         self.assert_base_inputs(repo, tree)?;
+
+        let provenance = self.provenance(base, tree);
+        let mut issue_ref = crate::evidence::IssueRef::from(issue);
+        issue_ref.title = secrets.redact(&issue.title);
+        let mut pack = crate::evidence::EvidencePack::new(
+            issue_ref,
+            "",
+            None,
+            "owner_trusted",
+            crate::evidence::TrustSummary {
+                level: "owner_trusted".into(),
+                owner_config_sha256: provenance.owner_config_sha256.clone(),
+                manifest_sha256: provenance.manifest_sha256.clone(),
+                oracle_base_exit: None,
+                oracle_candidate_exit: None,
+            },
+            crate::evidence::Pins {
+                base_sha: base.to_string(),
+                candidate_tree: tree.to_string(),
+                commit_sha: None,
+                inputs_pin: "owner_manifest".into(),
+            },
+        );
+
         let base_out = oracle.run_tree(repo, base, secrets).await?;
-        require_exit(&base_out, 1, "owner oracle baseline")?;
+        pack.trust.oracle_base_exit = base_out.exit_code;
+        if let Err(error) = require_exit(&base_out, 1, "owner oracle baseline") {
+            let reason = if base_out.timed_out {
+                "timed_out"
+            } else if base_out.exit_code == Some(0) {
+                "baseline_not_red"
+            } else {
+                "invalid_check"
+            };
+            return Err(super::reject(pack, reason, format!("{error:#}")));
+        }
         let target = oracle.private.path().join("target");
         let env = &oracle.env;
         let failing_base = private_check(&target, &issue.failing_check, env, secrets).await?;
-        require_valid_check(&failing_base, "base failing_check")?;
+        let mut failing = crate::evidence::CheckRecord {
+            command: issue.failing_check.command.clone(),
+            target: issue.failing_check.target.clone(),
+            timeout_secs: issue.failing_check.timeout_secs,
+            base: super::snapshot(&failing_base),
+            branch: None,
+        };
+        if let Err(error) = require_valid_check(&failing_base, "base failing_check") {
+            let reason = if failing_base.timed_out {
+                "timed_out"
+            } else {
+                "invalid_check"
+            };
+            pack.checks.failing = Some(failing);
+            return Err(super::reject(pack, reason, format!("{error:#}")));
+        }
         let specs = super::deep_check_specs(issue, &target);
         let mut deep_base = Vec::new();
         for command in &specs {
@@ -434,15 +483,55 @@ impl VerificationContext {
                 timeout_secs: issue.failing_check.timeout_secs.max(1),
             };
             let output = private_check(&target, &check, env, secrets).await?;
-            require_valid_check(&output, "base deep check")?;
+            if let Err(error) = require_valid_check(&output, "base deep check") {
+                let reason = if output.timed_out {
+                    "timed_out"
+                } else {
+                    "invalid_check"
+                };
+                pack.checks.deep = deep_base
+                    .iter()
+                    .zip(specs.iter())
+                    .map(|(base, command)| crate::evidence::DeepRecord {
+                        command: command.clone(),
+                        base: super::snapshot(base),
+                        branch: None,
+                    })
+                    .chain(std::iter::once(crate::evidence::DeepRecord {
+                        command: command.clone(),
+                        base: super::snapshot(&output),
+                        branch: None,
+                    }))
+                    .collect();
+                pack.checks.failing = Some(failing);
+                return Err(super::reject(pack, reason, format!("{error:#}")));
+            }
             deep_base.push(output);
         }
         oracle.assert_target_inputs()?;
         self.assert_integrity(repo)?;
         let candidate_out = oracle.run_tree(repo, tree, secrets).await?;
-        require_exit(&candidate_out, 0, "owner oracle candidate")?;
+        pack.trust.oracle_candidate_exit = candidate_out.exit_code;
+        if let Err(error) = require_exit(&candidate_out, 0, "owner oracle candidate") {
+            let reason = if candidate_out.timed_out {
+                "timed_out"
+            } else {
+                "oracle_candidate_red"
+            };
+            pack.checks.failing = Some(failing);
+            return Err(super::reject(pack, reason, format!("{error:#}")));
+        }
         let failing_branch = private_check(&target, &issue.failing_check, env, secrets).await?;
-        require_exit(&failing_branch, 0, "candidate failing_check")?;
+        failing.branch = Some(super::snapshot(&failing_branch));
+        pack.checks.failing = Some(failing);
+        if let Err(error) = require_exit(&failing_branch, 0, "candidate failing_check") {
+            let reason = if failing_branch.timed_out {
+                "timed_out"
+            } else {
+                "candidate_red"
+            };
+            return Err(super::reject(pack, reason, format!("{error:#}")));
+        }
         let mut deep_checks = Vec::new();
         for (command, base) in specs.into_iter().zip(deep_base) {
             let branch = if base.ok && !base.timed_out {
@@ -452,7 +541,27 @@ impl VerificationContext {
                     timeout_secs: issue.failing_check.timeout_secs.max(1),
                 };
                 let out = private_check(&target, &check, env, secrets).await?;
-                require_exit(&out, 0, "candidate deep check")?;
+                if let Err(error) = require_exit(&out, 0, "candidate deep check") {
+                    let reason = if out.timed_out {
+                        "timed_out"
+                    } else {
+                        "candidate_red"
+                    };
+                    deep_checks.push(super::DeepCheckResult {
+                        command,
+                        base,
+                        branch: Some(out),
+                    });
+                    pack.checks.deep = deep_checks
+                        .iter()
+                        .map(|deep| crate::evidence::DeepRecord {
+                            command: deep.command.clone(),
+                            base: super::snapshot(&deep.base),
+                            branch: deep.branch.as_ref().map(super::snapshot),
+                        })
+                        .collect();
+                    return Err(super::reject(pack, reason, format!("{error:#}")));
+                }
                 Some(out)
             } else {
                 None
@@ -463,6 +572,14 @@ impl VerificationContext {
                 branch,
             });
         }
+        pack.checks.deep = deep_checks
+            .iter()
+            .map(|deep| crate::evidence::DeepRecord {
+                command: deep.command.clone(),
+                base: super::snapshot(&deep.base),
+                branch: deep.branch.as_ref().map(super::snapshot),
+            })
+            .collect();
         oracle.assert_target_inputs()?;
         self.assert_integrity(repo)?;
         self.assert_candidate_sources(repo)?;
@@ -472,11 +589,20 @@ impl VerificationContext {
             &issue.forbidden_paths,
             &self.excluded_delivery_paths(),
         )?;
+        pack.diff = super::diff_record(&diff);
         if !diff.forbidden_hits.is_empty() {
-            bail!("delivery changes forbidden paths");
+            return Err(super::reject(
+                pack,
+                "forbidden_paths",
+                "delivery changes forbidden paths".into(),
+            ));
         }
+        pack.verdict = crate::evidence::Verdict {
+            passed: true,
+            reason: None,
+        };
         Ok(VerificationEvidence {
-            provenance: self.provenance(base, tree),
+            provenance,
             mode: "owner_trusted",
             failing_base,
             failing_branch,
@@ -484,6 +610,7 @@ impl VerificationContext {
             reproduce_branch: Some(candidate_out),
             deep_checks,
             diff,
+            pack,
         })
     }
 }
@@ -1220,6 +1347,21 @@ fn remove_safe_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Child interpreters (Node, Python) mishandle `\\?\` verbatim paths —
+/// `realpath` on them fails with `EISDIR`/`lstat 'C:'` — so the frozen
+/// environment exposes plain absolute paths instead.
+fn portable_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+            return format!(r"\\{unc}");
+        }
+        return stripped.to_string();
+    }
+    text.into_owned()
+}
+
 fn oracle_environment(root: &Path, repo: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     // No proxy credentials, provider keys, Git vars, PYTHONPATH, branch labels,
     // agent extensions or candidate env. Freeze tool lookup before repair and
@@ -1258,10 +1400,7 @@ fn oracle_environment(root: &Path, repo: &Path) -> anyhow::Result<BTreeMap<Strin
         ("TEMP", root.join("tmp")),
         ("XDG_CACHE_HOME", root.join("cache")),
     ] {
-        env.insert(
-            key.to_string(),
-            value.to_str().context("private path encoding")?.to_string(),
-        );
+        env.insert(key.to_string(), portable_path(&value));
     }
     for (key, value) in [
         ("LC_ALL", "C"),
@@ -1270,15 +1409,31 @@ fn oracle_environment(root: &Path, repo: &Path) -> anyhow::Result<BTreeMap<Strin
         ("PYTHONDONTWRITEBYTECODE", "1"),
         ("PYTHONNOUSERSITE", "1"),
         ("GIT_CONFIG_NOSYSTEM", "1"),
-        (
-            "GIT_CEILING_DIRECTORIES",
-            root.to_str().context("private path encoding")?,
-        ),
     ] {
         env.insert(key.to_string(), value.to_string());
     }
+    env.insert("GIT_CEILING_DIRECTORIES".into(), portable_path(root));
     Ok(env)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod portable_path_tests {
+    use super::portable_path;
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_windows_paths_become_child_interpretable() {
+        #[cfg(windows)]
+        {
+            assert_eq!(portable_path(Path::new(r"\\?\C:\a\b")), r"C:\a\b");
+            assert_eq!(
+                portable_path(Path::new(r"\\?\UNC\srv\share\x")),
+                r"\\srv\share\x"
+            );
+        }
+        assert_eq!(portable_path(Path::new("/a/b")), "/a/b");
+    }
+}

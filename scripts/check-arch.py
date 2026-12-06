@@ -59,6 +59,15 @@ MODULE_RULES: dict[str, set[str]] = {
         "check", "web", "session", "settings",
     },
     "trace": {"api", "serve", "web"},
+    "recovery": {"api", "serve", "web"},
+    "release_link": {
+        "api", "serve", "web", "deliver", "repair", "guard", "check", "pipeline",
+        "session", "settings",
+    },
+    "evidence": {
+        "api", "serve", "deliver", "repair", "verify", "guard", "check", "web",
+        "session", "settings", "git_ops", "instructions", "trace", "recovery", "secrets",
+    },
     "session": {"api", "serve"},
     "settings": {
         "api", "serve", "deliver", "repair", "verify", "guard", "instructions",

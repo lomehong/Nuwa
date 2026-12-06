@@ -368,3 +368,33 @@
 - 运维：v9–v13 升至 v14 必须停全部旧写者/自动重启入口、WAL 一致备份、核对 pending deliveries/slots 并先验证隔离副本；v14 重开亦须检查 pending。不混跑、不直接降级、不按 TTL 或人工猜测退款，详见 docs/08。未执行生产操作、付费模型或平台隔离验证。
 - 现有证据仅为 **Store 186 通过（timestamp/CLI refinements 前）与 quota 过滤 3 通过（refinements 前）**；不能视为当前最终复测。delivery 42 项运行结果待确认；最终格式/clippy、后端/迁移/CLI/API、TS 导出、web、架构/追溯与 diff gates 均待记录。本次仅文档；Batch5 已有结果与 Batch4 完整套件失败证据保留在 docs/07 §D。
 - 被否决备选：以 PR 历史计数代替原子预留；租约 TTL/午夜自动退款；请求后 supersede 挪用槽位；把确认时间当 GitHub 创建时间；把 runner 观测值当统一限额；声称 token 闸可硬封顶费用或撤回消费。
+---
+
+## ADR-029 · 按问题单的可信验证材料（EvidencePack，schema v15）
+
+- 状态：已接受、已本地实现（2026-12-06），**schema v15**；未提交/发版/生产操作。追溯：DES-029 → REQ-010、NFR-003、NFR-007（docs/10）。
+- 背景：验证证据此前只以 16KB 文本落在 `runs.verification_detail`、PR 正文与会话 `verification.txt`；门禁拒绝（候选红/未复现/超时/违禁路径）不产生任何结构化材料——strict 拒绝只留路径自由退出码，legacy 把分支输出塞进错误文本。按问题单审计“为什么交付/为什么拒绝”不可行。
+- 决策：
+  1. **证据与检查同源**：`verify` 在每步检查后增量组装 `evidence::EvidencePack`（身份、trust、pins、failing/reproduce/deep 检查、diff、判定、交付引用）；成功挂到 `VerificationEvidence.pack`，拒绝以类型化错误 `VerificationRejected{pack, message}` 携带，`Display` 逐字保留既有 bail 文案（benchmark/CI 字符串分类不受影响）；封闭原因码经 `pack.verdict.reason` 暴露。
+  2. **拒绝也留包**：`deliver` 在身份可用处补 `repo/run_id`、密封并写 `sessions/<fp>/evidence.json`，再原样抛出类型化错误；`work`/`fix` 落 `runs.evidence_json`（`verification_ok=false`）后走既有失败/配额/恢复分类，交付门槛与失败计数语义不变。
+  3. **完整性哈希与边界**：`sha256` 字段置空后按结构体声明序做规范序列化取 sha256；文本先脱敏后密封，存储 JSON 不再二次 redact（否则哈希失真）。整包 48KB 上限：超限先尾截断各输出（1KB）、再清空输出，置 `truncated=true`，判定与骨架不丢。
+  4. **如实标注**：`trust.level`（owner_trusted/legacy_untrusted）与 `pins.inputs_pin`（owner_manifest/signal_only）只做标注，不新增信任层、不改变交付门槛；`delivery.pr_url` 不回填（密封早于 PR 创建，以 run 行为准）；合并重验会使交付 commit 变化时重新密封。
+  5. **持久化与曝光**：schema v15 `runs.evidence_json`；成功交付的 PR/branch-only/fix 三条路径统一落验证字段与包（补齐 PR 路径此前不落验证字段的缺口）；API `GET /issues/{fp}/evidence`（摘要列表）与 `GET /issues/{fp}/runs/{id}/evidence`（完整包）；详情页证据卡展示 trust/判定/哈希/下载；CLI `nuwa evidence --db (--issue|--run) [--json] [--output]` 只读导出；PR 正文追加 `证据包: sha256:<12位>`。
+- 验证证据：见 docs/07 §D 2026-12-06 “可信验证材料”小节（测试与门禁结果）。
+- 被否决备选：sink 回调由 deliver 组包（步骤知识重复、拒绝双通道）；事后从错误文本拼装（拒绝运行无输出留存）；把 legacy 升格为 strict（另案）；先密封后回填 `pr_url`（哈希失真或二次改包）。
+
+
+---
+
+## ADR-030 · 发布关联与恢复证据（schema v16）
+
+- 状态：已接受、已本地实现（2026-12-06）；未提交/发版/生产操作。追溯：DES-030 → REQ-011、NFR-003（docs/10）。
+- 背景：merged/rejected 的 issue 收到任何可信时间新信号即回弹 `new`，即使信号来自尚未包含修复的旧 release；无法区分“修复未部署的噪声”与“部署后仍复现”。`deployment_status`/`recovery_status` 恒为 unknown。
+- 决策：
+  1. **矩阵由 Store 裁决，关系由调用方证明**：`ReleaseRelation{Included,NotIncluded,Unknown}` 由 `release_link` 计算后传入 `report_signal_attested`；仅 merged + 可信来源/可信时间生效：NotIncluded→不回弹（`pre_deploy`，event `deployment: fix_not_deployed …`）；Included→回弹并记 `regression: fix deployed, issue reported again`；Unknown/不可信→回弹（今日语义）。rejected 无修复提交，不适用。
+  2. **判定来源分层**：HTTP ingest 不做网络判定（其观测不授信，relation 恒 Unknown）；仅 owner-attested `nuwa ingest --trust-observations` 在进入 Store 前做有界 GitHub compare（5s，任何失败→Unknown）；serve 对账器进程内 TTL 1h 缓存，有 runner checkout 且对象可达时本地 `merge-base --is-ancestor` 优先。
+  3. **恢复=release 门 + 观测机会**：serve 每个 sync tick 对 merged 且带修复提交的 issue，取窗口 `NUWA_RECOVERY_WINDOW_DAYS`（默认 7，1–90）内同 repo 按环境的最新可信发布活动；全部活跃环境 Included 且窗口满 → 写 `recovery: recovered window=… envs=… fix=… sha256=…`（按 detail 等式幂等）；任一环境 NotIncluded → `fix_not_deployed` 事件（不宣称恢复）；unknown/窗口未满 → 仅写 `fix_deployed` 观察证据。窗口内无可信活动不判定。
+  4. **证据即事件**：deployment/recovery 事件（actor=system）是唯一事实源；API 详情从时间线事件派生 `deployment_status ∈ unknown|not_deployed|deployed`、`recovery_status ∈ unknown|observing|recovered`；无事件保持 unknown。recovered 是旁路证据维度，不改 merged 终态、不代替人工合并闸。
+  5. **零新表**：schema v16 仅重建 `signal_observations` 放宽 disposition CHECK（新增 `pre_deploy`），修复提交取最近一次带 commit 的 run（issues 无独立列）。
+- 边界：恢复证据=“release 含修复 + 观测机会下沉默”，不是部署/健康系统证明；不可信/延迟/重复观测不得驱动抑制或恢复（ADR-023）。
+- 被否决备选：全异步补偿（需回滚 new 状态）；读时现算（不可缓存、无持久证据）；HTTP ingest 同步判定（把不授信观测接上网络权威）；按自然日/停机窗口宣称恢复。

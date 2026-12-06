@@ -6,12 +6,15 @@ mod ci_watch;
 mod config_activation;
 mod deliver;
 mod env_store;
+mod evidence;
 mod git_ops;
 mod guard;
 mod instructions;
 mod issue;
 mod pipeline;
 mod quota;
+mod recovery;
+mod release_link;
 mod repair;
 mod secrets;
 mod serve;
@@ -135,7 +138,7 @@ async fn run_command() -> anyhow::Result<()> {
         // Heap-pin command futures so verifier/repair state does not accumulate
         // in the dispatch frame on Windows' smaller main-thread stack.
         Some("fix") => Box::pin(run_fix()).await,
-        Some("ingest") => run_ingest(argv.collect()),
+        Some("ingest") => Box::pin(run_ingest(argv.collect())).await,
         Some("work") => Box::pin(run_work(argv.collect())).await,
         Some("serve") => Box::pin(serve::run_serve(argv.collect())).await,
         Some("status") => run_status(argv.collect()),
@@ -143,10 +146,12 @@ async fn run_command() -> anyhow::Result<()> {
         Some("reopen") => run_reopen(argv.collect()),
         Some("ignore") => run_ignore(argv.collect()),
         Some("check") => Box::pin(check::run(argv.collect())).await,
+        Some("recover") => Box::pin(recovery::run(argv.collect())).await,
+        Some("evidence") => evidence::cli(argv.collect()),
         Some("benchmark") => Box::pin(benchmark::run(argv.collect())).await,
         Some("migrate-env") => run_migrate_env(argv.collect()),
         other => bail!(
-            "usage: nuwa fix --issue <path> --repo <path> [--provider anthropic|faux] [--model <id>] [--max-turns N] [--push] [--pr] [--no-deliver]\n            nuwa ingest --signal <path> [--db <path>] [--trust-observations <source-id>]\n              --trust-observations: owner attests imported observation times and exact environment/release relations are verified; never inferred from JSON or HTTP authentication\n            nuwa work --db <path> --instructions <path> [--provider anthropic|faux] [--runner-id <id>] [--service-unit <unit>] [--pool N] [--push] [--pr] [--loop --interval N]\n            nuwa serve --db <path> [--listen 127.0.0.1:7321]   (HTTP ingest for 青鸟 HTTPSink)\n            nuwa status [--db <path>]\n            nuwa sync --db <path>   (pr_open 问题单与 GitHub 对账：merged→merged, closed→rejected)\n            nuwa reopen --db <path> --fingerprint <fp> [--reason <text>]   (owner reviewed an escalation)\n            nuwa ignore --db <path> --fingerprint <fp> [--reason <text>]   (owner mute / not a bug)\n            nuwa check --instructions <path> [--repo <path>] [--base main] [--json]   (preflight a repo config)\n            nuwa benchmark [run] [--db <path>] [--provider faux|zai|anthropic] [--model <id>] [--scenario <name,...>] [--max-turns N] [--json]   (repair benchmark; `benchmark list` prints scenarios)\n            nuwa migrate-env [--env-file <path>]   (deploy-time env key migration)\n        (got {other:?})"
+            "usage: nuwa fix --issue <path> --repo <path> [--provider anthropic|faux] [--model <id>] [--max-turns N] [--push] [--pr] [--no-deliver]\n            nuwa ingest --signal <path> [--db <path>] [--trust-observations <source-id>]\n              --trust-observations: owner attests imported observation times and exact environment/release relations are verified; never inferred from JSON or HTTP authentication\n            nuwa work --db <path> --instructions <path> [--provider anthropic|faux] [--runner-id <id>] [--service-unit <unit>] [--pool N] [--push] [--pr] [--loop --interval N]\n            nuwa serve --db <path> [--listen 127.0.0.1:7321]   (HTTP ingest for 青鸟 HTTPSink)\n            nuwa status [--db <path>]\n            nuwa sync --db <path>   (pr_open 问题单与 GitHub 对账：merged→merged, closed→rejected)\n            nuwa reopen --db <path> --fingerprint <fp> [--reason <text>]   (owner reviewed an escalation)\n            nuwa ignore --db <path> --fingerprint <fp> [--reason <text>]   (owner mute / not a bug)\n            nuwa check --instructions <path> [--repo <path>] [--base main] [--json]   (preflight a repo config)\n            nuwa recover --db <path> --repo <checkout> --list [--json]   (unfinished deliveries + retained branches)\n            nuwa recover --db <path> --repo <checkout> --delivery <id> (--attest-absent | --attest-pr <url>) [--push] [--reason <text>]   (owner-reviewed reconciliation; evidence rules unchanged)\n            nuwa evidence --db <path> (--issue <fp> | --run <id>) [--json] [--output <new JSON>]   (read-only verification evidence packs)\n            nuwa benchmark [run] [--db <path>] [--provider faux|zai|anthropic] [--model <id>] [--scenario <name,...>] [--max-turns N] [--json]   (repair benchmark; `benchmark list` prints scenarios)\n            nuwa migrate-env [--env-file <path>]   (deploy-time env key migration)\n        (got {other:?})"
         ),
     }
 }
@@ -291,7 +296,7 @@ fn run_migrate_env(args: Vec<String>) -> anyhow::Result<()> {
 /// Fingerprint + dedup + cooldown decision happens here, per docs/07 A-1.
 /// Only an owner's explicit `--trust-observations <source-id>` attests that
 /// imported times and the exact environment/release relation were verified.
-fn run_ingest(args: Vec<String>) -> anyhow::Result<()> {
+async fn run_ingest(args: Vec<String>) -> anyhow::Result<()> {
     let mut signal_path = None;
     let mut db_path = std::path::PathBuf::from("shanhaijing.db");
     let mut trusted_source = None;
@@ -326,13 +331,19 @@ fn run_ingest(args: Vec<String>) -> anyhow::Result<()> {
     }
     validate_observations(&signals, trusted_source.as_deref())?;
     for (index, signal) in signals.iter().enumerate() {
-        let line = report_one_with_source(&store, signal, now, trusted_source.as_deref())
-            .with_context(|| {
-                format!(
-                    "ingest stopped after {index}/{} signals; earlier receipts remain committed",
-                    signals.len()
-                )
-            })?;
+        let relation = if trusted_source.is_some() {
+            merged_relation_for(&store, signal).await
+        } else {
+            shanhaijing::ReleaseRelation::Unknown
+        };
+        let line =
+            report_one_attested(&store, signal, now, trusted_source.as_deref(), relation)
+                .with_context(|| {
+                    format!(
+                        "ingest stopped after {index}/{} signals; earlier receipts remain committed",
+                        signals.len()
+                    )
+                })?;
         println!("{line}");
     }
     if let Some(issue) = store.ready_issue(now)? {
@@ -354,6 +365,46 @@ pub(crate) fn report_one(
     report_one_with_source(store, signal, now, None)
 }
 
+/// Owner-attested merges: prove (bounded, best-effort) whether the observed
+/// release already contains the merged fix commit. Anything unavailable → Unknown
+/// (state machine then keeps today's reopen semantics).
+async fn merged_relation_for(
+    store: &shanhaijing::Store,
+    signal: &shanhaijing::Signal,
+) -> shanhaijing::ReleaseRelation {
+    let Some(release) = signal.release_sha.as_deref() else {
+        return shanhaijing::ReleaseRelation::Unknown;
+    };
+    if !release_link::valid_hex40(release) {
+        return shanhaijing::ReleaseRelation::Unknown;
+    }
+    let fp = shanhaijing::fingerprint::compute(
+        &signal.repo,
+        &signal.language,
+        signal.message.as_deref(),
+        &signal.stack_trace,
+    );
+    let Ok(merged) = store.merged_operations() else {
+        return shanhaijing::ReleaseRelation::Unknown;
+    };
+    let Some((_, _, fix, _)) = merged.into_iter().find(|(row_fp, ..)| *row_fp == fp) else {
+        return shanhaijing::ReleaseRelation::Unknown;
+    };
+    let Some(token) = crate::env_store::var("NUWA_GITHUB_TOKEN")
+        .or_else(|| crate::env_store::var("GITHUB_TOKEN"))
+    else {
+        return shanhaijing::ReleaseRelation::Unknown;
+    };
+    release_link::relation_via_api(
+        &signal.repo,
+        &fix,
+        release,
+        &token,
+        "https://api.github.com",
+    )
+    .await
+}
+
 /// Owner-attested import path; `source` must come from CLI intent, not JSON.
 fn report_one_with_source(
     store: &shanhaijing::Store,
@@ -361,7 +412,17 @@ fn report_one_with_source(
     now: i64,
     source: Option<&str>,
 ) -> anyhow::Result<String> {
-    let line = match store.report_signal_with_source(signal, now, source)? {
+    report_one_attested(store, signal, now, source, shanhaijing::ReleaseRelation::Unknown)
+}
+
+fn report_one_attested(
+    store: &shanhaijing::Store,
+    signal: &shanhaijing::Signal,
+    now: i64,
+    source: Option<&str>,
+    relation: shanhaijing::ReleaseRelation,
+) -> anyhow::Result<String> {
+    let line = match store.report_signal_attested(signal, now, source, relation)? {
         shanhaijing::ReportOutcome::NewIssue { fingerprint } => {
             format!("new issue  : {fingerprint} — ready for pickup")
         }
@@ -389,6 +450,12 @@ fn report_one_with_source(
             occurrences,
         } => {
             format!("REGRESSION : {fingerprint} reopened (occurrences={occurrences})")
+        }
+        shanhaijing::ReportOutcome::PreDeploy {
+            fingerprint,
+            occurrences,
+        } => {
+            format!("PRE-DEPLOY : {fingerprint} counted, release precedes fix (stays merged, occurrences={occurrences})")
         }
         shanhaijing::ReportOutcome::Delayed {
             fingerprint,
@@ -1746,7 +1813,7 @@ fn mark_recovery_ambiguous(
 
 /// Injectable network boundary: tests exercise the actual recovery decisions,
 /// ownership checks and transactions without credentials or GitHub requests.
-async fn reconcile_delivery_claim<F>(
+pub(crate) async fn reconcile_delivery_claim<F>(
     store: &shanhaijing::Store,
     claim: &shanhaijing::DeliveryClaim,
     slug: &str,
@@ -2286,7 +2353,8 @@ async fn work_once_claimed(
     let now = now_ms();
     let repo_config = &trusted.instructions;
     // Pending evidence belongs to delivery recovery, not a fresh repair/reset.
-    if !store.pending_deliveries(&repo_config.repo)?.is_empty() {
+    let pending = store.pending_deliveries(&repo_config.repo)?;
+    if let Some(first) = pending.first() {
         live_update(
             &live,
             "standing_down",
@@ -2295,6 +2363,14 @@ async fn work_once_claimed(
             Some("unfinished delivery requires reconciliation".into()),
         )
         .await;
+        // One transition event per blocker, not one per poll: the release is
+        // `nuwa recover --list` followed by an attested reconciliation.
+        recovery::note_block(
+            store,
+            &repo_config.repo,
+            Some(format!("delivery:{}", first.id)),
+            &first.fingerprint,
+        );
         return Ok(false);
     }
     // 活性必须在任何早退之前可见：配额待定/预检失败都不是"进程死了"。
@@ -2485,9 +2561,16 @@ async fn work_once_claimed(
         store.release_issue(&fp, &message, retry_at, now_ms())?;
         mark_stand_down(&live, retry_at).await;
         live_update(&live, "standing_down", None, None, Some(message.clone())).await;
+        recovery::note_block(
+            store,
+            &repo_config.repo,
+            Some(format!("branch:{stale_branch}")),
+            &fp,
+        );
         eprintln!("branch     : {message}");
         return Ok(false);
     }
+    recovery::note_block(store, &repo_config.repo, None, &fp);
 
     let prior_context = build_prior_context(store, &repo_config.repo, &fp, secrets);
     // 问题单在 `start_run` 之前构建：确定性会话目录要在第一次生命周期写入时
@@ -2921,6 +3004,22 @@ async fn work_once_claimed(
     {
         Ok(d) => d,
         Err(e) => {
+            // 门禁拒绝的运行也落结构化证据，再走既有失败分类。
+            if let Some(rejected) = e.downcast_ref::<crate::verify::VerificationRejected>() {
+                persist_run(
+                    store,
+                    &run_id,
+                    shanhaijing::RunUpdate {
+                        verification_ok: Some(false),
+                        verification_detail: Some(bounded_text(
+                            &secrets.redact(&rejected.message),
+                        )),
+                        evidence_json: Some(rejected.pack.to_json()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
             // A recheck may deny delivery after another worker spent tokens.
             // Pending remote evidence remains protected inside the gate handler.
             if let Some(gate) = e.downcast_ref::<quota::TokenGateExceeded>() {
@@ -3009,6 +3108,20 @@ async fn work_once_claimed(
             return Ok(true);
         }
     };
+
+    // 不论 PR/分支形态，交付成功的 run 都携带密封证据包（此前只有
+    // branch-only 记账块写验证字段，PR 路径缺证据）。
+    persist_run(
+        store,
+        &run_id,
+        shanhaijing::RunUpdate {
+            verification_ok: Some(true),
+            verification_detail: Some(delivered.verification_detail.clone()),
+            evidence_json: Some(delivered.evidence_json.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
 
     println!(
         "risk       : files={} +{} -{} tests={} ci={}",
@@ -3682,6 +3795,20 @@ async fn fix_with_limits(
     let delivered = match delivered {
         Ok(delivered) => delivered,
         Err(error) => {
+            // 门禁拒绝的运行也落结构化证据，再走既有失败分类。
+            if let Some(rejected) = error.downcast_ref::<crate::verify::VerificationRejected>() {
+                let _ = store.update_run(
+                    &run_id,
+                    &shanhaijing::RunUpdate {
+                        verification_ok: Some(false),
+                        verification_detail: Some(bounded_text(
+                            &secrets.redact(&rejected.message),
+                        )),
+                        evidence_json: Some(rejected.pack.to_json()),
+                        ..Default::default()
+                    },
+                );
+            }
             // A successful PR completion may precede a checkout cleanup error.
             // Never replace that durable success with a failure/quota outcome.
             let run = store
@@ -3717,6 +3844,7 @@ async fn fix_with_limits(
                 pr_url: delivered.pr_url.clone(),
                 verification_ok: Some(true),
                 verification_detail: Some(secrets.redact(&delivered.verification_detail)),
+                evidence_json: Some(delivered.evidence_json.clone()),
                 change_stat: Some(secrets.redact(&delivered.change_stat)),
                 ..Default::default()
             },
@@ -3796,7 +3924,11 @@ mod tests {
         if let Some(source) = source {
             args.extend(["--trust-observations".into(), source.into()]);
         }
-        run_ingest(args)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+            .block_on(run_ingest(args))
     }
 
     fn ingest_terminal(store: &shanhaijing::Store, fp: &str, terminal: shanhaijing::State) {
@@ -3955,7 +4087,12 @@ mod tests {
         }
         let store = shanhaijing::Store::open(dir.path().join("ingest.db")).expect("store");
         assert!(store.list_issues().expect("no partial receipts").is_empty());
-        assert!(run_ingest(vec!["--trust-observations".into()]).is_err());
+        assert!(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+            .block_on(run_ingest(vec!["--trust-observations".into()]))
+            .is_err());
     }
 
     #[test]
@@ -5873,6 +6010,15 @@ mod tests {
         assert!(
             !run.verification_detail.as_deref().unwrap_or("").is_empty(),
             "verification evidence must land on the run"
+        );
+        let pack = run.evidence_json.as_deref().unwrap_or("");
+        assert!(
+            pack.contains("\"schema_version\":1") && pack.contains("\"passed\":true"),
+            "sealed evidence pack must land on the run: {pack}"
+        );
+        assert!(
+            pack.len() > 100 && pack.contains("\"sha256\":\""),
+            "the pack must carry its integrity digest"
         );
         assert!(
             !run.change_stat.as_deref().unwrap_or("").is_empty(),

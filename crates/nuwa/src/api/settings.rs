@@ -1312,6 +1312,7 @@ mod tests {
         "NUWA_PUBLIC_BASE_URL",
         "NUWA_INTERVAL",
         "NUWA_CI_TIMEOUT",
+        "NUWA_RECOVERY_WINDOW_DAYS",
         "NUWA_SYNC_INTERVAL",
         "NUWA_DAILY_PR_LIMIT",
         "NUWA_MAX_TURNS",

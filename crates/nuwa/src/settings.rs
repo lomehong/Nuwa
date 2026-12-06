@@ -21,6 +21,7 @@ pub const ENV_KEYS: &[&str] = &[
     "NUWA_PUBLIC_BASE_URL",
     "NUWA_INTERVAL",
     "NUWA_CI_TIMEOUT",
+    "NUWA_RECOVERY_WINDOW_DAYS",
     "NUWA_SYNC_INTERVAL",
     "NUWA_DAILY_PR_LIMIT",
     "NUWA_MAX_TURNS",
@@ -278,6 +279,21 @@ pub const SETTINGS_SCHEMA: &[SettingSpec] = &[
         ),
         1,
         86_400,
+    ),
+    bounded(
+        spec(
+            "NUWA_RECOVERY_WINDOW_DAYS",
+            "Recovery window",
+            "ops",
+            "int",
+            Some("7"),
+            &[],
+            false,
+            "serve",
+            "恢复判定窗口（天，1–90；发布含修复后窗口内观测机会与沉默）",
+        ),
+        1,
+        90,
     ),
     bounded(
         spec(

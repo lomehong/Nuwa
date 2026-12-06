@@ -1069,6 +1069,7 @@ Batch3 additive `configuration: ProcessConfigDto`（§7.10）只报告**此 serv
 | `NUWA_PUBLIC_BASE_URL` | 模型 | url | 空 | work | 否 | PR 中的控制台链接，空则省略 |
 | `NUWA_INTERVAL` | Runner | int | `30` | work | 否 | 1–86400 秒 |
 | `NUWA_CI_TIMEOUT` | Runner | int | `600` | work | 否 | 1–86400 秒 |
+| `NUWA_RECOVERY_WINDOW_DAYS` | int | 7 | 1–90 | serve | 恢复判定窗口（天） |
 | `NUWA_SYNC_INTERVAL` | 运维 | int | `600` | serve | 否 | 60–86400 秒 |
 | `NUWA_DAILY_PR_LIMIT` | Runner | int | `5` | work | 否 | 1–100 |
 | `NUWA_MAX_TURNS` | Runner | int | `30` | work | 否 | 1–1000 |

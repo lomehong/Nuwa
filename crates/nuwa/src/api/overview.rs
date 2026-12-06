@@ -11,7 +11,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::api::common::{
-    attention_kind, issue_is_stuck, runner_intervals, DAY_MS, RUNNER_OFFLINE_MS, STATES,
+    attention_kind, delivery_blocked_index, issue_is_stuck, runner_intervals, DAY_MS,
+    RUNNER_OFFLINE_MS, STATES,
 };
 use crate::api::ApiError;
 use crate::serve::AppState;
@@ -201,10 +202,14 @@ fn build_attention(
     runner_intervals: &BTreeMap<&str, u64>,
     now: i64,
 ) -> ShanResult<Vec<AttentionItem>> {
+    let blocked = delivery_blocked_index(store)?;
     let mut candidates = Vec::new();
     for issue in issues {
         let stuck = issue_is_stuck(store, issue, runner_intervals, now)?;
-        let Some(kind) = attention_kind(store, issue, stuck, now)? else {
+        let blocked_at = blocked
+            .get(&(issue.repo.clone(), issue.fingerprint.clone()))
+            .copied();
+        let Some(kind) = attention_kind(store, issue, stuck, blocked_at, now)? else {
             continue;
         };
         let (reason_code, reason_text) = kind.reason(store, issue)?;

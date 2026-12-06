@@ -294,6 +294,27 @@ async fn noop_repro_only_branch_cheat_and_exception_swallow_do_not_fix_the_subje
 }
 
 #[tokio::test]
+async fn candidate_red_rejection_carries_sealed_pack_and_keeps_message() {
+    let fixture = Fixture::new(ORACLE, command(), 10, true);
+    let context = fixture.prepare().await.expect("snapshot");
+    let error = fixture.verify(&context).await.expect_err("noop must reject");
+    assert!(format!("{error:#}").contains("owner oracle candidate: expected exit 0"));
+    let rejected = error
+        .downcast_ref::<crate::verify::VerificationRejected>()
+        .expect("typed rejection");
+    assert!(!rejected.pack.verdict.passed);
+    assert_eq!(
+        rejected.pack.verdict.reason.as_deref(),
+        Some("oracle_candidate_red")
+    );
+    assert_eq!(rejected.pack.mode, "owner_trusted");
+    assert_eq!(rejected.pack.trust.level, "owner_trusted");
+    assert_eq!(rejected.pack.trust.oracle_base_exit, Some(1));
+    assert_eq!(rejected.pack.trust.oracle_candidate_exit, Some(1));
+    assert_eq!(rejected.pack.sha256.len(), 64);
+}
+
+#[tokio::test]
 async fn tamper_delete_type_and_staged_executable_mode_are_refused() {
     let fixture = Fixture::new(ORACLE, command(), 10, true);
     let context = fixture.prepare().await.expect("snapshot");

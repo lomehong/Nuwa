@@ -257,6 +257,11 @@ export function ProjectPage() {
         />
         <LedgerStat label="队列" value={String(project.queued)} />
         <LedgerStat label="运行中" value={String(project.running)} />
+        <LedgerStat
+          label="交付阻塞"
+          value={String(project.pending_deliveries)}
+          tone={project.pending_deliveries > 0 ? "danger" : undefined}
+        />
         <LedgerStat label="PR 待合并" value={String(project.pr_open)} />
         <LedgerStat
           label="UTC 准入槽位 / 观测最大值"
@@ -274,6 +279,9 @@ export function ProjectPage() {
         UTC 今日确认 PR（创建 / 本地观测记录）：{project.prs_today}。
         准入槽位包含在途、结果不明及已消耗；重试保留原准入日。
         分母是 runner 上报值的观测最大值，不是中心统一硬上限；策略由创建进程解析，各进程可能不同。
+        {project.pending_deliveries > 0
+          ? " 交付阻塞：未完成的交付在收敛前会暂停本仓库领单；在服务器运行 nuwa recover --list 核查，复核后用 --attest-absent / --attest-pr 立即对账（证据规则不变）。"
+          : null}
       </p>
 
       <div className="grid gap-4 sm:grid-cols-2">

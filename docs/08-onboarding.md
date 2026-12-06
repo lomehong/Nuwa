@@ -336,6 +336,8 @@ cd web && NUWA_E2E_BASE_URL=http://127.0.0.1:7404 NUWA_E2E_TOKEN=dummy npm run t
 | `nuwa status [--db p]` | 全部问题单：状态/严重度/频次/PR 链接 |
 | `nuwa work …` | 领单 → 修复 → 验证 → 交付（`--no-deliver` 只修不交；`--runner-id`/`--service-unit` 见第 3 节） |
 | `nuwa reopen --db p --fingerprint FP` | 人工复核升级单后重新入队（清冷却） |
+| `nuwa recover --db p --repo <checkout> --list [--json]` | 未决交付与 `agent/fix/*` 分支只读清单：谁在阻塞仓库、各自 head/年龄 |
+| `nuwa recover --db p --repo <checkout> --delivery ID (--attest-absent \| --attest-pr URL) [--push] [--reason t]` | 所有者复核后立即对账：attest 只授权“现在执行”，证据规则不变——adopt 需同 head/base 的 open PR；absent 需明确无 PR 且条件清理成功（远端清理需 `--push`），否则拒绝并保留证据。未决交付在收敛前仍令整仓待命 |
 | `nuwa fix [--db p] --issue … --repo …` | 手工指定问题单跑一次；默认 DB 为 `shanhaijing.db`，须与 work 共库并取得自己的 checkout 租约 |
 | `nuwa migrate-env [--env-file p]` | 停写离线维护：小写键迁大写，写前备份 `.bak`、受保护临时文件原子替换；实际改写移除 revision marker，不得并发保存 |
 

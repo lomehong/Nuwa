@@ -62,6 +62,55 @@ pub struct DiffSummary {
     pub removed: u64,
 }
 
+/// 门禁拒绝携带的验证材料：证据与检查同源，拒绝也有结构化留痕。
+/// 封闭原因码经 `pack.verdict.reason` 暴露；`message` 与既有 bail 文案逐字一致。
+#[derive(Debug)]
+pub struct VerificationRejected {
+    pub pack: crate::evidence::EvidencePack,
+    pub message: String,
+}
+
+impl std::fmt::Display for VerificationRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for VerificationRejected {}
+
+pub(crate) fn reject(
+    mut pack: crate::evidence::EvidencePack,
+    reason: &'static str,
+    message: String,
+) -> anyhow::Error {
+    pack.verdict.passed = false;
+    pack.verdict.reason = Some(reason.to_string());
+    anyhow::Error::new(VerificationRejected {
+        pack: pack.seal(),
+        message,
+    })
+}
+
+pub(crate) fn snapshot(out: &CheckOutput) -> crate::evidence::CheckSnapshot {
+    crate::evidence::CheckSnapshot {
+        ok: out.ok,
+        exit_code: out.exit_code,
+        timed_out: out.timed_out,
+        output: out.output.clone(),
+    }
+}
+
+pub(crate) fn diff_record(diff: &DiffSummary) -> crate::evidence::DiffRecord {
+    crate::evidence::DiffRecord {
+        files: diff.files.len() as u64,
+        added: diff.added,
+        removed: diff.removed,
+        touches_tests: diff.touches_tests,
+        touches_ci: diff.touches_ci,
+        forbidden_hits: diff.forbidden_hits.clone(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VerificationEvidence {
     pub provenance: TrustProvenance,
@@ -75,6 +124,8 @@ pub struct VerificationEvidence {
     /// the base (currently Go: `go vet` + `go build`).
     pub deep_checks: Vec<DeepCheckResult>,
     pub diff: DiffSummary,
+    /// 结构化验证材料（未密封；由交付/持久化层补身份后 seal）。
+    pub pack: crate::evidence::EvidencePack,
 }
 
 impl VerificationEvidence {
@@ -238,6 +289,9 @@ pub async fn verify(
         }
     }
     evidence.provenance = context.provenance(&base_sha, &tree);
+    // 材料与真实验证锚点对齐：base 为解析后的 SHA，candidate 为受验快照树。
+    evidence.pack.pins.base_sha = base_sha.clone();
+    evidence.pack.pins.candidate_tree = tree.clone();
     context.record_verified(&base_sha, &tree)?;
     Ok(evidence)
 }
@@ -253,61 +307,128 @@ async fn verify_legacy(
     let worktree = BaseWorktree::create(repo, base)?;
     let base_dir = worktree.path();
 
+    let mut issue_ref = crate::evidence::IssueRef::from(issue);
+    issue_ref.title = secrets.redact(&issue.title);
+    let mut pack = crate::evidence::EvidencePack::new(
+        issue_ref,
+        "",
+        None,
+        "",
+        crate::evidence::TrustSummary {
+            level: "legacy_untrusted".into(),
+            ..Default::default()
+        },
+        crate::evidence::Pins {
+            base_sha: base.to_string(),
+            candidate_tree: String::new(),
+            commit_sha: None,
+            inputs_pin: "signal_only".into(),
+        },
+    );
+    let check_record = |check: &crate::issue::FailingCheck,
+                        base: &CheckOutput,
+                        branch: Option<&CheckOutput>| crate::evidence::CheckRecord {
+        command: check.command.clone(),
+        target: check.target.clone(),
+        timeout_secs: check.timeout_secs,
+        base: snapshot(base),
+        branch: branch.map(snapshot),
+    };
+
     let failing_base = run_check(base_dir, &issue.failing_check, &env, secrets).await?;
+    let failing = check_record(&issue.failing_check, &failing_base, None);
     if failing_base.timed_out {
-        bail!(
-            "failing_check timed out on base after {}s:\n{}",
-            issue.failing_check.timeout_secs,
-            failing_base.output
-        );
+        pack.checks.failing = Some(failing);
+        return Err(reject(
+            pack,
+            "timed_out",
+            format!(
+                "failing_check timed out on base after {}s:\n{}",
+                issue.failing_check.timeout_secs, failing_base.output
+            ),
+        ));
     }
-    trusted::require_valid_check(&failing_base, "base failing_check")?;
+    if let Err(error) = trusted::require_valid_check(&failing_base, "base failing_check") {
+        let reason = if failing_base.timed_out {
+            "timed_out"
+        } else {
+            "invalid_check"
+        };
+        pack.checks.failing = Some(failing);
+        return Err(reject(pack, reason, format!("{error:#}")));
+    }
     let failing_branch = run_check(repo, &issue.failing_check, &env, secrets).await?;
+    let failing = check_record(&issue.failing_check, &failing_base, Some(&failing_branch));
 
     let configured = issue.reproduce_check.as_ref();
-    let (mode, reproduce_base, reproduce_branch) = if let Some(check) = configured {
+    let (mode, reproduce_base, reproduce_branch, reproduce_record) = if let Some(check) = configured {
         // A configured command may invoke a reproducer the agent added on the
         // branch; make it available in the clean base worktree.
         copy_reproducer_if_present(repo, base_dir)?;
         let base_out = run_check(base_dir, check, &env, secrets).await?;
         let branch_out = run_check(repo, check, &env, secrets).await?;
-        ("configured", Some(base_out), Some(branch_out))
+        let record = check_record(check, &base_out, Some(&branch_out));
+        ("configured", Some(base_out), Some(branch_out), Some(record))
     } else if !failing_base.ok {
-        ("failing_check", None, None)
+        ("failing_check", None, None, None)
     } else {
         let (path, bytes) = find_reproducer(repo)?;
         trusted::write_safe_file(base_dir, path.to_str().context("reproducer path")?, &bytes)?;
         let check = reproducer_check(&path);
         let base_out = run_check(base_dir, &check, &env, secrets).await?;
         let branch_out = run_check(repo, &check, &env, secrets).await?;
-        ("reproducer", Some(base_out), Some(branch_out))
+        let record = check_record(&check, &base_out, Some(&branch_out));
+        ("reproducer", Some(base_out), Some(branch_out), Some(record))
     };
+    pack.mode = mode.into();
+    pack.checks.failing = Some(failing.clone());
+    pack.checks.reproduce = reproduce_record;
 
     match mode {
         "configured" => {
             let base_out = reproduce_base.as_ref().expect("configured base");
             let branch_out = reproduce_branch.as_ref().expect("configured branch");
             if base_out.timed_out {
-                bail!("reproduce_check timed out on base:\n{}", base_out.output);
+                return Err(reject(
+                    pack,
+                    "timed_out",
+                    format!("reproduce_check timed out on base:\n{}", base_out.output),
+                ));
             }
-            trusted::require_valid_check(base_out, "base reproduce_check")?;
+            if let Err(error) = trusted::require_valid_check(base_out, "base reproduce_check") {
+                let reason = if base_out.timed_out {
+                    "timed_out"
+                } else {
+                    "invalid_check"
+                };
+                return Err(reject(pack, reason, format!("{error:#}")));
+            }
             if base_out.ok {
-                bail!(
-                    "reproduce_check passes on the base commit — it does not reproduce the bug:\n{}",
-                    base_out.output
-                );
+                return Err(reject(
+                    pack,
+                    "reproduce_not_reproduced",
+                    format!(
+                        "reproduce_check passes on the base commit — it does not reproduce the bug:\n{}",
+                        base_out.output
+                    ),
+                ));
             }
             if branch_out.timed_out {
-                bail!(
-                    "reproduce_check timed out on branch:\n{}",
-                    branch_out.output
-                );
+                return Err(reject(
+                    pack,
+                    "timed_out",
+                    format!("reproduce_check timed out on branch:\n{}", branch_out.output),
+                ));
             }
             if !branch_out.ok {
-                bail!(
-                    "reproduce_check still fails on the branch:\n{}",
-                    branch_out.output
-                );
+                return Err(reject(
+                    pack,
+                    "reproduce_still_fails",
+                    format!(
+                        "reproduce_check still fails on the branch:\n{}",
+                        branch_out.output
+                    ),
+                ));
             }
         }
         "failing_check" => {
@@ -317,52 +438,99 @@ async fn verify_legacy(
             let base_out = reproduce_base.as_ref().expect("reproducer base");
             let branch_out = reproduce_branch.as_ref().expect("reproducer branch");
             if base_out.timed_out {
-                bail!("reproducer timed out on base:\n{}", base_out.output);
+                return Err(reject(
+                    pack,
+                    "timed_out",
+                    format!("reproducer timed out on base:\n{}", base_out.output),
+                ));
             }
-            trusted::require_valid_check(base_out, "base reproducer")?;
+            if let Err(error) = trusted::require_valid_check(base_out, "base reproducer") {
+                let reason = if base_out.timed_out {
+                    "timed_out"
+                } else {
+                    "invalid_check"
+                };
+                return Err(reject(pack, reason, format!("{error:#}")));
+            }
             if base_out.ok {
-                bail!(
-                    ".nuwa/repro.sh passes on the base commit — it does not reproduce the bug:\n{}",
-                    base_out.output
-                );
+                return Err(reject(
+                    pack,
+                    "reproduce_not_reproduced",
+                    format!(
+                        ".nuwa/repro.sh passes on the base commit — it does not reproduce the bug:\n{}",
+                        base_out.output
+                    ),
+                ));
             }
             if branch_out.timed_out {
-                bail!("reproducer timed out on branch:\n{}", branch_out.output);
+                return Err(reject(
+                    pack,
+                    "timed_out",
+                    format!("reproducer timed out on branch:\n{}", branch_out.output),
+                ));
             }
             if !branch_out.ok {
-                bail!(
-                    ".nuwa/repro.sh still fails on the branch:\n{}",
-                    branch_out.output
-                );
+                return Err(reject(
+                    pack,
+                    "reproduce_still_fails",
+                    format!(
+                        ".nuwa/repro.sh still fails on the branch:\n{}",
+                        branch_out.output
+                    ),
+                ));
             }
         }
         _ => unreachable!("verification mode"),
     }
 
     if failing_branch.timed_out {
-        bail!(
-            "failing_check timed out on the branch after {}s:\n{}",
-            issue.failing_check.timeout_secs,
-            failing_branch.output
-        );
+        return Err(reject(
+            pack,
+            "timed_out",
+            format!(
+                "failing_check timed out on the branch after {}s:\n{}",
+                issue.failing_check.timeout_secs, failing_branch.output
+            ),
+        ));
     }
     if !failing_branch.ok {
-        bail!(
-            "failing_check does not pass on the branch:\n{}",
-            failing_branch.output
-        );
+        return Err(reject(
+            pack,
+            "candidate_red",
+            format!(
+                "failing_check does not pass on the branch:\n{}",
+                failing_branch.output
+            ),
+        ));
     }
 
     let deep_checks = run_deep_checks(issue, base_dir, repo, &env, secrets).await?;
+    pack.checks.deep = deep_checks
+        .iter()
+        .map(|deep| crate::evidence::DeepRecord {
+            command: deep.command.clone(),
+            base: snapshot(&deep.base),
+            branch: deep.branch.as_ref().map(snapshot),
+        })
+        .collect();
 
     let diff = diff_summary(repo, base, &issue.forbidden_paths)?;
+    pack.diff = diff_record(&diff);
     if !diff.forbidden_hits.is_empty() {
-        bail!(
-            "delivery changes forbidden paths:\n{}",
-            diff.forbidden_hits.join("\n")
-        );
+        return Err(reject(
+            pack,
+            "forbidden_paths",
+            format!(
+                "delivery changes forbidden paths:\n{}",
+                diff.forbidden_hits.join("\n")
+            ),
+        ));
     }
 
+    pack.verdict = crate::evidence::Verdict {
+        passed: true,
+        reason: None,
+    };
     Ok(VerificationEvidence {
         provenance,
         mode,
@@ -372,6 +540,7 @@ async fn verify_legacy(
         reproduce_branch,
         deep_checks,
         diff,
+        pack,
     })
 }
 
@@ -1117,6 +1286,63 @@ mod tests {
         assert_eq!(evidence.provenance.trust_level, "legacy_untrusted");
         assert!(!evidence.failing_base.ok);
         assert!(evidence.failing_branch.ok);
+    }
+
+    #[tokio::test]
+    async fn branch_still_red_rejection_carries_pack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let issue = issue(&exists_command("fixed.txt"));
+
+        let err = verify(&repo, &issue, "main", &Secrets::default())
+            .await
+            .expect_err("branch is still red");
+        assert!(format!("{err:#}").contains("failing_check does not pass on the branch"));
+        let rejected = err
+            .downcast_ref::<VerificationRejected>()
+            .expect("typed rejection");
+        assert_eq!(rejected.pack.mode, "failing_check");
+        assert_eq!(rejected.pack.trust.level, "legacy_untrusted");
+        assert_eq!(rejected.pack.pins.inputs_pin, "signal_only");
+        assert_eq!(
+            rejected.pack.verdict.reason.as_deref(),
+            Some("candidate_red")
+        );
+        let failing = rejected.pack.checks.failing.as_ref().expect("record");
+        assert!(!failing.base.ok);
+        assert!(failing.branch.as_ref().is_some_and(|branch| !branch.ok));
+        assert_eq!(rejected.pack.sha256.len(), 64);
+
+    }
+
+    #[tokio::test]
+    async fn legacy_success_pack_is_unsealed_and_matches_evidence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join("fixed.txt"), "fixed\n").expect("write");
+        let issue = issue(&exists_command("fixed.txt"));
+
+        let evidence = verify(&repo, &issue, "main", &Secrets::default())
+            .await
+            .expect("verify");
+        assert_eq!(evidence.pack.mode, evidence.mode);
+        assert!(evidence.pack.verdict.passed);
+        assert_eq!(evidence.pack.trust.level, "legacy_untrusted");
+        assert_eq!(evidence.pack.pins.inputs_pin, "signal_only");
+        assert!(!evidence.pack.pins.candidate_tree.is_empty());
+        assert!(
+            evidence.pack.sha256.is_empty(),
+            "sealing belongs to the delivery layer"
+        );
+        let failing = evidence
+            .pack
+            .checks
+            .failing
+            .as_ref()
+            .expect("failing record");
+        assert!(failing.branch.as_ref().expect("branch snapshot").ok);
     }
 
     #[tokio::test]

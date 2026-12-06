@@ -145,6 +145,11 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
         )
         .route("/issues", get(issues::list))
         .route("/issues/{fp}", get(issues::detail))
+        .route("/issues/{fp}/evidence", get(issues::evidence_index))
+        .route(
+            "/issues/{fp}/runs/{run_id}/evidence",
+            get(issues::evidence_detail),
+        )
         .route("/issues/{fp}/transcript", get(transcript::transcript))
         .route("/issues/{fp}/reopen", post(actions::reopen))
         .route("/issues/{fp}/ignore", post(actions::ignore))

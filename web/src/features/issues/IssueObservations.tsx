@@ -30,7 +30,21 @@ type ObservationDetail = Partial<Pick<
 >>;
 
 function evidenceStatus(status: string | undefined): string {
-  return !status || status === "unknown" ? "未知" : `未知（未支持的状态：${status}）`;
+  switch (status) {
+    case "deployed":
+      return "修复已部署";
+    case "not_deployed":
+      return "修复未部署";
+    case "observing":
+      return "观察中";
+    case "recovered":
+      return "已恢复（证据）";
+    case undefined:
+    case "unknown":
+      return "未知";
+    default:
+      return `未知（未支持的状态：${status}）`;
+  }
 }
 
 function ReceiptTime({ value }: { value: number | null | undefined }) {
@@ -107,7 +121,10 @@ export function IssueObservations({ detail }: { detail: ObservationDetail }) {
           <div className="mb-3 space-y-1 border-b border-border pb-3 text-body-sm text-text-secondary">
             <p>部署状态：{evidenceStatus(detail.deployment_status)}</p>
             <p>恢复状态：{evidenceStatus(detail.recovery_status)}</p>
-            <p>PR 已合并不等于已部署，也不等于运行时已恢复；尚未接入部署或健康证据。</p>
+            <p>
+              PR 已合并不等于已部署，也不等于运行时已恢复；部署/恢复状态来自对账事件证据（release
+              含修复 + 观测机会下沉默），不是健康监控。
+            </p>
             <p>来源授信与采集时间状态分别记录；上报的环境/版本不构成部署或恢复证明。</p>
           </div>
           {items.length === 0 ? (

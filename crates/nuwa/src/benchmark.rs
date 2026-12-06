@@ -26,6 +26,7 @@ use shanhaijing::{BenchmarkFinish, BenchmarkResultInput, BenchmarkRunRow, Benchm
 struct BenchmarkAssets;
 
 mod batch4;
+mod historical;
 pub use batch4::run_batch4;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +133,12 @@ struct RunOptions {
 }
 
 pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
+    if args.first().map(String::as_str) == Some("historical") {
+        return Box::pin(historical::run(args.into_iter().skip(1).collect())).await;
+    }
+    if args.first().map(String::as_str) == Some("__historical-worker") {
+        return Box::pin(historical::worker(args.into_iter().skip(1).collect())).await;
+    }
     let mut args = args;
     if args.first().map(String::as_str) == Some("batch4") {
         if args.len() != 3 || args[1] != "--output" {
@@ -660,6 +667,25 @@ fn bounded(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn historical_cli_help_is_available_without_source_or_store() {
+        run(vec!["historical".into(), "--help".into()])
+            .await
+            .expect("historical help must not need a database or model");
+    }
+
+    #[tokio::test]
+    async fn historical_cli_live_requires_an_explicit_token_budget() {
+        let error = run(vec![
+            "historical".into(),
+            "--provider".into(),
+            "zai".into(),
+        ])
+        .await
+        .expect_err("live providers must declare a soft cap");
+        assert!(format!("{error:#}").contains("max-tokens"));
+    }
 
     #[test]
     fn only_one_explicit_fixed_outcome_counts_as_a_claim() {

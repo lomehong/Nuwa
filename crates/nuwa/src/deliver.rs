@@ -364,6 +364,10 @@ pub struct DeliverReport {
     pub change_stat: String,
     /// Delivery diff risk profile (tests/CI touched, sizes, forbidden hits).
     pub risk: crate::verify::DiffSummary,
+    /// 已脱敏、已密封的证据包 JSON（与 session evidence.json 一致）。
+    pub evidence_json: String,
+    /// 证据包完整性哈希（sha256 hex）。
+    pub evidence_sha256: String,
 }
 
 /// Delivery failures caused by transport/API availability are not the issue's
@@ -986,12 +990,33 @@ async fn deliver_inner(
         "deliver   : verification gate `{}`…",
         issue.failing_check.command
     );
-    let mut evidence = ownership
+    let mut evidence = match ownership
         .wait(
             None,
             crate::verify::verify(repo, issue, &base_oid, secrets, verification),
         )
-        .await?;
+        .await
+    {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            // 拒绝也要留材料：补身份、密封、写会话目录，再原样返回带类型错误。
+            let error = match error.downcast::<crate::verify::VerificationRejected>() {
+                Ok(rejected) => {
+                    let mut rejected = rejected;
+                    rejected.pack = rejected.pack.with_identity(repo_id, run_id).seal();
+                    let path = sessions_dir
+                        .join(issue.short_fingerprint())
+                        .join("evidence.json");
+                    std::fs::create_dir_all(path.parent().context("evidence dir")?)?;
+                    std::fs::write(&path, rejected.pack.to_json())
+                        .context("write evidence pack")?;
+                    anyhow::Error::new(rejected)
+                }
+                Err(other) => other,
+            };
+            return Err(error);
+        }
+    };
     guard.ensure()?;
     verification.assert_verified_candidate(repo, &base_oid)?;
     let mut verified_base = base_oid.clone();
@@ -1075,6 +1100,20 @@ async fn deliver_inner(
         &evidence.provenance.candidate_tree,
         true,
     )?;
+    let sealed = evidence
+        .pack
+        .clone()
+        .with_identity(repo_id, run_id)
+        .with_delivery(branch.clone(), commit.clone())
+        .seal();
+    let mut evidence_sha256 = sealed.sha256.clone();
+    let mut evidence_json = sealed.to_json();
+    let pack_path = sessions_dir
+        .join(issue.short_fingerprint())
+        .join("evidence.json");
+    std::fs::create_dir_all(pack_path.parent().context("evidence dir")?)?;
+    guard.ensure()?;
+    std::fs::write(&pack_path, &evidence_json).context("write evidence pack")?;
     if fail_point == Some(FailPoint::AfterCommit) {
         anyhow::bail!("test fail point: after commit");
     }
@@ -1254,6 +1293,17 @@ async fn deliver_inner(
                             bail!("test crash: after supersede");
                         }
                     }
+                    // 合并重验后的证据包与最终 commit 一起重新密封。
+                    let resealed = evidence
+                        .pack
+                        .clone()
+                        .with_identity(repo_id, run_id)
+                        .with_delivery(branch.clone(), commit.clone())
+                        .seal();
+                    evidence_sha256 = resealed.sha256.clone();
+                    evidence_json = resealed.to_json();
+                    std::fs::write(&pack_path, &evidence_json)
+                        .context("write merged evidence pack")?;
                 }
             }
         }
@@ -1371,7 +1421,7 @@ async fn deliver_inner(
                  ## 风险画像\n\n- files: {files}, +{added}/-{removed}\n- touches tests: {tests}\n- touches CI: {ci}\n- forbidden hits: {forbidden}\n\n\
                  ## 根因\n\n{root_cause}\n\n\
                  ## 改动清单\n\n```text\n{stat}```\n\n\
-                 ## 验证证据\n\n```text\n{evidence}```\n\n\
+                 ## 验证证据\n\n```text\n{evidence}```\n\n证据包: sha256:{evidence_digest}（会话 evidence.json）\n\n\
                  ## 前序尝试\n\n{prior}\n\n\
                  ## 堆栈\n\n```text\n{stack}\n```\n\n\
                  ## 会话\n\n- run: `{run_id}`\n{transcript}\n\n\
@@ -1390,6 +1440,7 @@ async fn deliver_inner(
                 },
                 root_cause = root_cause_excerpt(&root_cause, 800),
                 evidence = evidence_detail,
+                evidence_digest = &evidence_sha256[..12.min(evidence_sha256.len())],
                 run_id = report.run_id,
             );
             let pr_title = format!("fix: {title}");
@@ -1653,6 +1704,8 @@ async fn deliver_inner(
         verification_detail,
         change_stat,
         risk: evidence.diff,
+        evidence_json,
+        evidence_sha256,
     })
 }
 
@@ -2444,6 +2497,68 @@ mod tests {
         .trim()
         .is_empty());
         assert!(fixture.repo.join("nuwa.repo.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn candidate_red_rejection_writes_session_evidence_without_git_effects() {
+        let fixture = DeliveryFixture::new().await;
+        // 非空改动但不满足判据：删除 fix.go 并写入无关文件。
+        std::fs::remove_file(fixture.repo.join("fix.go")).expect("broken candidate");
+        std::fs::write(fixture.repo.join("unrelated.txt"), "noise\n").expect("unrelated change");
+        let error = fixture
+            .deliver(&FakeGitHub::new(ApiMode::Success), true, true, None)
+            .await
+            .expect_err("candidate must be rejected");
+        assert!(
+            format!("{error:#}").contains("failing_check does not pass on the branch"),
+            "{error:#}"
+        );
+        let rejected = error
+            .downcast_ref::<crate::verify::VerificationRejected>()
+            .expect("typed rejection");
+        let path = fixture
+            .dir
+            .path()
+            .join("sessions")
+            .join(issue().short_fingerprint())
+            .join("evidence.json");
+        let raw = std::fs::read_to_string(path).expect("rejection evidence.json");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("valid pack");
+        assert_eq!(value["verdict"]["passed"], false);
+        assert_eq!(value["verdict"]["reason"], "candidate_red");
+        assert_eq!(value["repo"], "acme/app");
+        assert_eq!(value["pins"]["inputs_pin"], "signal_only");
+        assert_eq!(
+            value["sha256"].as_str(),
+            Some(rejected.pack.sha256.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_delivery_reports_and_writes_sealed_evidence_pack() {
+        let fixture = DeliveryFixture::new().await;
+        let api = FakeGitHub::new(ApiMode::Success);
+        let delivered = fixture.deliver(&api, true, true, None).await.expect("delivery");
+        assert_eq!(delivered.evidence_sha256.len(), 64);
+        let path = fixture
+            .dir
+            .path()
+            .join("sessions")
+            .join(issue().short_fingerprint())
+            .join("evidence.json");
+        let raw = std::fs::read_to_string(path).expect("evidence.json");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("valid pack");
+        assert_eq!(value["sha256"], delivered.evidence_sha256);
+        assert_eq!(value["verdict"]["passed"], true);
+        assert_eq!(value["repo"], "acme/app");
+        assert_eq!(value["delivery"]["commit"], delivered.commit);
+        assert_eq!(value["checks"]["failing"]["branch"]["ok"], true);
+        let bodies = api.bodies.lock().expect("bodies");
+        let digest = &delivered.evidence_sha256[..12];
+        assert!(
+            bodies[0].contains(&format!("证据包: sha256:{digest}")),
+            "PR body must carry the evidence digest"
+        );
     }
 
     #[tokio::test]

@@ -177,6 +177,23 @@ pub enum ShanError {
 
 pub type ShanResult<T> = Result<T, ShanError>;
 
+/// Trusted release activity row: (fingerprint, environment, release_sha, at).
+pub type ReleaseActivity = (String, Option<String>, Option<String>, i64);
+
+/// How an observed release relates to a merged issue's fix commit. Computed by
+/// the caller (Store never touches git or the network); only trusted-source
+/// observations may use a non-`Unknown` relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReleaseRelation {
+    /// The release contains the fix commit (or is identical to it).
+    Included,
+    /// The release provably precedes the fix commit.
+    NotIncluded,
+    /// No trustworthy relation could be established.
+    #[default]
+    Unknown,
+}
+
 /// What reporting a signal decided.
 #[derive(Debug, Clone, Serialize)]
 pub enum ReportOutcome {
@@ -195,6 +212,12 @@ pub enum ReportOutcome {
     },
     /// Terminal-state issue reported again: regression, reopened as `new`.
     Regression {
+        fingerprint: String,
+        occurrences: u64,
+    },
+    /// Observed release provably precedes the deployed fix: counted, but the
+    /// issue stays merged (not a regression).
+    PreDeploy {
         fingerprint: String,
         occurrences: u64,
     },
@@ -547,6 +570,8 @@ pub struct RunUpdate {
     pub ci_verdict: Option<String>,
     pub session_dir: Option<String>,
     pub error: Option<String>,
+    /// 按问题单的可信验证材料：已脱敏、已密封的 EvidencePack JSON。
+    pub evidence_json: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -592,6 +617,8 @@ pub struct RunRow {
     pub verification_detail: Option<String>,
     pub session_dir: Option<String>,
     pub error: Option<String>,
+    /// 按问题单的可信验证材料：已脱敏、已密封的 EvidencePack JSON。
+    pub evidence_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -680,6 +707,15 @@ pub struct DeliveryRow {
     pub detail: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Oldest unfinished delivery per (repo, fingerprint): what blocks a repo's
+/// next claim and for how long, without loading every delivery row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeliverySummary {
+    pub repo: String,
+    pub fingerprint: String,
+    pub oldest_created_at: i64,
 }
 
 /// Authority to mutate one exact delivery identity. Never log the token.
@@ -931,7 +967,7 @@ const RUN_COLUMNS: &str =
         phase, outcome, ci_verdict, turns, tokens_uncached, tokens_cached, provider,
         model, root_cause, change_stat, branch, commit_sha, pr_url, pr_opened_at,
         verification_ok, verification_detail, session_dir, error, compactions,
-        context_window, messages";
+        context_window, messages, evidence_json";
 
 /// Runner telemetry upsert shared by the plain path and the lease acquisition,
 /// so both keep the same column list. Lease columns and the immutable startup
@@ -1002,6 +1038,18 @@ impl Store {
         now_ms: i64,
         trusted_source: Option<&str>,
     ) -> ShanResult<ReportOutcome> {
+        self.report_signal_attested(signal, now_ms, trusted_source, ReleaseRelation::Unknown)
+    }
+
+    /// Attested variant: the caller has proven `relation` against the merged
+    /// fix commit for this observation (owner-attested ingest / reconcile).
+    pub fn report_signal_attested(
+        &self,
+        signal: &Signal,
+        now_ms: i64,
+        trusted_source: Option<&str>,
+        relation: ReleaseRelation,
+    ) -> ShanResult<ReportOutcome> {
         let fp = fingerprint::compute(
             &signal.repo,
             &signal.language,
@@ -1014,11 +1062,16 @@ impl Store {
         // be reopened using a stale terminal-state observation.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         observation.check_duplicate_on(&tx)?;
-        let existing: Option<(String, u64, i64, String, i64)> = tx
+        // 修复提交取最近一次带 commit 的 run（issues 无独立 commit 列，零 schema 变更）。
+        let existing: Option<(String, u64, i64, String, i64, Option<String>)> = tx
             .query_row(
-                "SELECT state, occurrences, cooldown_until, severity, state_changed_at FROM issues WHERE fingerprint = ?1",
+                "SELECT state, occurrences, cooldown_until, severity, state_changed_at,
+                    (SELECT commit_sha FROM runs
+                      WHERE fingerprint = ?1 AND commit_sha IS NOT NULL
+                      ORDER BY started_at DESC, id DESC LIMIT 1)
+                 FROM issues WHERE fingerprint = ?1",
                 [&fp],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .map(Some)
             .or_else(|e| match e {
@@ -1026,7 +1079,7 @@ impl Store {
                 other => Err(other),
             })?;
 
-        let Some((state, occurrences, cooldown_until, current_severity, state_changed_at)) =
+        let Some((state, occurrences, cooldown_until, current_severity, state_changed_at, commit_sha)) =
             existing
         else {
             tx.execute(
@@ -1104,6 +1157,28 @@ impl Store {
                 fingerprint: fp,
                 occurrences,
             }
+        } else if state == State::Merged
+            && relation == ReleaseRelation::NotIncluded
+            && observation.trusted_source.is_some()
+        {
+            // 可证未部署：release 不包含修复提交，这不是回归，问题单保持 merged。
+            let env = signal.environment.as_deref().unwrap_or("unknown");
+            let release = signal.release_sha.as_deref().unwrap_or("unknown");
+            let fix = commit_sha.as_deref().unwrap_or("unknown");
+            record_event_on(
+                &tx,
+                &fp,
+                now_ms,
+                Some(&signal.repo),
+                "system",
+                "deployment",
+                &format!("fix_not_deployed env={env} release={release} fix={fix}"),
+            )?;
+            observation.disposition = "pre_deploy".into();
+            ReportOutcome::PreDeploy {
+                fingerprint: fp,
+                occurrences,
+            }
         } else if matches!(state, State::Merged | State::Rejected) {
             // Automatic regression is narrower than the owner's generic
             // transition API, which also permits Ignored/Escalated -> New.
@@ -1113,6 +1188,14 @@ impl Store {
                  WHERE fingerprint=?1 AND state IN ('merged', 'rejected')",
                 rusqlite::params![fp, now_ms],
             )?;
+            let deploy_proven = state == State::Merged
+                && relation == ReleaseRelation::Included
+                && observation.trusted_source.is_some();
+            let detail = if deploy_proven {
+                "regression: fix deployed, issue reported again"
+            } else {
+                "regression: terminal issue reported again"
+            };
             record_event_on(
                 &tx,
                 &fp,
@@ -1120,7 +1203,7 @@ impl Store {
                 Some(&signal.repo),
                 "system",
                 "state_changed",
-                "regression: terminal issue reported again",
+                detail,
             )?;
             observation.disposition = "regression".into();
             ReportOutcome::Regression {
@@ -1786,6 +1869,60 @@ impl Store {
         }
         tx.commit()?;
         Ok(claims)
+    }
+
+    /// Owner-initiated recovery claims one exact unfinished delivery. The repo
+    /// scoping prevents an id from another repository granting local authority.
+    pub fn claim_delivery_by_id(
+        &self,
+        repo: &str,
+        id: &str,
+        owner: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> ShanResult<Option<DeliveryClaim>> {
+        if ttl_ms <= 0 || owner.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let delivery = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                 WHERE repo=?1 AND id=?2
+                   AND state IN ('intent','pushed','pr_requested','ambiguous')
+                   AND (claim_token IS NULL OR claim_until <= ?3)"
+            ))?;
+            let mut rows =
+                stmt.query_map(rusqlite::params![repo, id, now_ms], delivery_from_row)?;
+            rows.next().transpose()?
+        };
+        let Some(delivery) = delivery else {
+            return Ok(None);
+        };
+        let claim = claim_delivery_on(&tx, delivery, owner, now_ms, ttl_ms)?;
+        tx.commit()?;
+        Ok(claim)
+    }
+
+    /// Oldest pending delivery per fingerprint across repos, ordered for
+    /// stable presentation in the recovery list and attention queue.
+    pub fn pending_delivery_summaries(&self) -> ShanResult<Vec<PendingDeliverySummary>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT repo, fingerprint, MIN(created_at) FROM deliveries
+             WHERE state IN ('intent','pushed','pr_requested','ambiguous')
+             GROUP BY repo, fingerprint
+             ORDER BY repo, fingerprint",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PendingDeliverySummary {
+                repo: row.get(0)?,
+                fingerprint: row.get(1)?,
+                oldest_created_at: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn renew_delivery_claim(
@@ -3037,6 +3174,59 @@ impl Store {
         Ok(count as u64)
     }
 
+    /// Merged issues with their fix commit (latest run carrying a commit).
+    /// Zero schema change: issues has no commit column; runs is authoritative.
+    pub fn merged_operations(&self) -> ShanResult<Vec<(String, String, String, i64)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT i.fingerprint, i.repo, i.state_changed_at,
+                (SELECT r.commit_sha FROM runs r
+                  WHERE r.fingerprint = i.fingerprint AND r.commit_sha IS NOT NULL
+                  ORDER BY r.started_at DESC, r.id DESC LIMIT 1)
+             FROM issues i WHERE i.state = 'merged'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (fingerprint, repo, commit, changed_at) = row?;
+            if let Some(commit) = commit {
+                out.push((fingerprint, repo, commit, changed_at));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Trusted release activity for a repo since `since_ms` (observation
+    /// opportunity / deployment candle). Untrusted or time-unknown receipts
+    /// never appear here.
+    pub fn trusted_release_activity(
+        &self,
+        repo: &str,
+        since_ms: i64,
+    ) -> ShanResult<Vec<ReleaseActivity>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT o.fingerprint, o.environment, o.release_sha,
+                COALESCE(o.observed_at_ms, o.received_at_ms)
+             FROM signal_observations o JOIN issues i ON i.fingerprint = o.fingerprint
+             WHERE i.repo = ?1 AND o.trusted_source IS NOT NULL
+               AND o.time_status = 'trusted' AND o.release_sha IS NOT NULL
+               AND COALESCE(o.observed_at_ms, o.received_at_ms) >= ?2
+             ORDER BY 4 DESC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![repo, since_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn get(&self, fingerprint: &str) -> ShanResult<Option<IssueSnapshot>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -4033,7 +4223,8 @@ impl Store {
                 error = COALESCE(?17, error),
                 compactions = COALESCE(?18, compactions),
                 context_window = COALESCE(?19, context_window),
-                messages = COALESCE(?20, messages)
+                messages = COALESCE(?20, messages),
+                evidence_json = COALESCE(?21, evidence_json)
              WHERE id = ?1 AND finished_at IS NULL",
             rusqlite::params![
                 id,
@@ -4056,6 +4247,7 @@ impl Store {
                 u.compactions,
                 u.context_window,
                 u.messages,
+                u.evidence_json,
             ],
         )?;
         if changed == 0 {
@@ -4133,6 +4325,7 @@ impl Store {
             compactions: row.get(25)?,
             context_window: row.get(26)?,
             messages: row.get(27)?,
+            evidence_json: row.get(28)?,
         })
     }
 
@@ -5305,6 +5498,85 @@ mod tests {
             .expect("legacy unchanged")
             .run_id
             .is_none());
+    }
+
+    #[test]
+    fn claim_delivery_by_id_is_scoped_to_repo_and_pending_state() {
+        let store = Store::open(":memory:").expect("store");
+        let start = delivery_start();
+        let seed = store
+            .claim_delivery(&start, "seed", 10)
+            .expect("claim")
+            .expect("won");
+        assert!(store.release_delivery_claim(&seed, 10).expect("release"));
+        let wrong_repo = store
+            .claim_delivery_by_id("example.com/other", &start.id, "recover", 11, 10)
+            .expect("scope read");
+        assert!(wrong_repo.is_none());
+        let claim = store
+            .claim_delivery_by_id(&start.repo, &start.id, "recover", 11, 10)
+            .expect("claim by id")
+            .expect("claimed");
+        assert_eq!(claim.delivery.branch, start.branch);
+        store
+            .mark_delivery_owned(&claim, DeliveryState::Failed, None, None, Some("done"), 12)
+            .expect("terminal");
+        assert!(store
+            .claim_delivery_by_id(&start.repo, &start.id, "again", 13, 10)
+            .expect("terminal read")
+            .is_none());
+    }
+
+    #[test]
+    fn pending_summaries_report_oldest_per_fingerprint_across_repos() {
+        let store = Store::open(":memory:").expect("store");
+        let first = delivery_start();
+        store
+            .claim_delivery(&first, "seed-a", 10)
+            .expect("first")
+            .expect("won");
+        store
+            .claim_delivery(
+                &DeliveryStart {
+                    id: "delivery-second".into(),
+                    fingerprint: "fp-other".into(),
+                    repo: "example.com/other".into(),
+                    now: 12,
+                    ..delivery_start()
+                },
+                "seed-b",
+                12,
+            )
+            .expect("second")
+            .expect("won");
+        store
+            .claim_delivery(
+                &DeliveryStart {
+                    id: "delivery-newer".into(),
+                    now: 25,
+                    ..delivery_start()
+                },
+                "seed-c",
+                25,
+            )
+            .expect("third")
+            .expect("won");
+        let summaries = store.pending_delivery_summaries().expect("summaries");
+        assert_eq!(
+            summaries,
+            vec![
+                PendingDeliverySummary {
+                    repo: "example.com/app".into(),
+                    fingerprint: "fp-delivery".into(),
+                    oldest_created_at: 10,
+                },
+                PendingDeliverySummary {
+                    repo: "example.com/other".into(),
+                    fingerprint: "fp-other".into(),
+                    oldest_created_at: 12,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -6935,6 +7207,111 @@ mod tests {
         assert_eq!(issue.occurrences, 2);
         // Reopened: pickable again.
         assert!(store.ready_issue(t0 + 2).expect("ready").is_some());
+    }
+
+    fn merged_issue_with_fix(store: &Store, t0: i64) -> String {
+        store.report_signal(&signal(), t0).expect("report");
+        let fp = store
+            .ready_issue(t0)
+            .expect("ready")
+            .expect("issue")
+            .fingerprint;
+        store
+            .start_run(&crate::RunStart {
+                id: "run-fix".into(),
+                fingerprint: fp.clone(),
+                runner_id: "r".into(),
+                repo: "example.com/spike-target".into(),
+                started_at: t0,
+                provider: None,
+                model: None,
+            })
+            .expect("run");
+        store
+            .update_run(
+                "run-fix",
+                &crate::RunUpdate {
+                    commit_sha: Some("c".repeat(40)),
+                    ..Default::default()
+                },
+            )
+            .expect("commit");
+        for to in [State::Triggered, State::Fixing, State::PrOpen, State::Merged] {
+            store.set_state(&fp, to, t0, None).expect("state");
+        }
+        fp
+    }
+
+    #[test]
+    fn attested_pre_deploy_recurrence_stays_merged_with_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("s.db")).expect("open");
+        let t0 = 9_000_000;
+        let fp = merged_issue_with_fix(&store, t0);
+        let mut sig = signal();
+        sig.release_sha = Some("a".repeat(40));
+        sig.environment = Some("prod".into());
+        match store
+            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::NotIncluded)
+            .expect("report")
+        {
+            ReportOutcome::PreDeploy { occurrences, .. } => assert_eq!(occurrences, 2),
+            other => panic!("expected PreDeploy, got {other:?}"),
+        }
+        let row = store
+            .list_issues()
+            .expect("issues")
+            .into_iter()
+            .find(|row| row.fingerprint == fp)
+            .expect("issue row");
+        assert_eq!(row.state, "merged");
+        assert!(store.ready_issue(t0 + 20).expect("ready").is_none());
+        let latest = store.events_for(&fp, 5).expect("events").remove(0);
+        assert_eq!(latest.kind, "deployment");
+        assert!(
+            latest.detail.starts_with("fix_not_deployed env=prod"),
+            "{}",
+            latest.detail
+        );
+    }
+
+    #[test]
+    fn attested_deployed_recurrence_reopens_as_fix_ineffective() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("s.db")).expect("open");
+        let t0 = 9_100_000;
+        let fp = merged_issue_with_fix(&store, t0);
+        let mut sig = signal();
+        sig.release_sha = Some("a".repeat(40));
+        match store
+            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::Included)
+            .expect("report")
+        {
+            ReportOutcome::Regression { occurrences, .. } => assert_eq!(occurrences, 2),
+            other => panic!("expected Regression, got {other:?}"),
+        }
+        assert!(store.ready_issue(t0 + 20).expect("ready").is_some(), "reopened");
+        let latest = store.events_for(&fp, 5).expect("events").remove(0);
+        assert_eq!(latest.kind, "state_changed");
+        assert!(latest.detail.contains("fix deployed"), "{}", latest.detail);
+    }
+
+    #[test]
+    fn untrusted_recurrence_ignores_not_included_relation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("s.db")).expect("open");
+        let t0 = 9_200_000;
+        let _fp = merged_issue_with_fix(&store, t0);
+        let mut sig = signal();
+        sig.release_sha = Some("a".repeat(40));
+        match store
+            .report_signal_attested(&sig, t0 + 10, None, ReleaseRelation::NotIncluded)
+            .expect("report")
+        {
+            ReportOutcome::Regression { .. } => {}
+            other => panic!("expected Regression, got {other:?}"),
+        }
+        assert!(store.ready_issue(t0 + 20).expect("ready").is_some(), "reopened");
     }
 
     #[test]
@@ -11438,5 +11815,68 @@ mod repo_tests {
             .get_benchmark_run("missing")
             .expect("missing")
             .is_none());
+    }
+
+    #[test]
+    fn release_activity_and_merged_operations_expose_trusted_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("s.db")).expect("open");
+        let t0 = 9_300_000;
+        store.report_signal(&signal(), t0).expect("report");
+        let fp = store
+            .ready_issue(t0)
+            .expect("ready")
+            .expect("issue")
+            .fingerprint;
+        store
+            .start_run(&crate::RunStart {
+                id: "run-fix".into(),
+                fingerprint: fp.clone(),
+                runner_id: "r".into(),
+                repo: "example.com/spike-target".into(),
+                started_at: t0,
+                provider: None,
+                model: None,
+            })
+            .expect("run");
+        store
+            .update_run(
+                "run-fix",
+                &crate::RunUpdate {
+                    commit_sha: Some("c".repeat(40)),
+                    ..Default::default()
+                },
+            )
+            .expect("commit");
+        for to in [State::Triggered, State::Fixing, State::PrOpen, State::Merged] {
+            store.set_state(&fp, to, t0, None).expect("state");
+        }
+        let ops = store.merged_operations().expect("ops");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].0, fp);
+        assert_eq!(ops[0].2, "c".repeat(40));
+        let mut sig = signal();
+        sig.release_sha = Some("a".repeat(40));
+        sig.environment = Some("prod".into());
+        sig.observed_at = Some(t0 + 5);
+        store
+            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::Included)
+            .expect("report");
+        let rows = store
+            .trusted_release_activity("example.com/spike-target", t0)
+            .expect("activity");
+        assert!(rows.iter().any(|(f, env, rel, at)| *f == fp
+            && env.as_deref() == Some("prod")
+            && rel.as_deref().is_some_and(|r| r == "a".repeat(40))
+            && *at == t0 + 5));
+        // 不可信来源不进入活动视图。
+        let mut untrusted = signal();
+        untrusted.release_sha = Some("b".repeat(40));
+        untrusted.observed_at = Some(t0 + 30);
+        store.report_signal(&untrusted, t0 + 40).expect("untrusted");
+        let rows = store
+            .trusted_release_activity("example.com/spike-target", t0 + 20)
+            .expect("activity");
+        assert!(rows.iter().all(|(_, _, _, at)| *at <= t0 + 5));
     }
 }

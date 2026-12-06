@@ -151,7 +151,11 @@ export function IssueDetailPage() {
         <div className="min-w-0 space-y-6">
           <IssueTimeline items={data.timeline} />
           <IssueObservations detail={data} />
-          <IssueEvidence run={evidenceRun} attempt={evidenceAttempt} />
+          <IssueEvidence
+            run={evidenceRun}
+            attempt={evidenceAttempt}
+            fingerprint={data.issue.fingerprint}
+          />
           <StackSample text={data.stack_sample} />
           <IssueRuns
             runs={data.runs}
