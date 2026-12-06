@@ -402,13 +402,15 @@ pub struct EvidenceIndexEntryDto {
 }
 
 fn evidence_summary(run: &RunRow) -> Option<EvidenceSummaryDto> {
-    let value: serde_json::Value =
-        serde_json::from_str(run.evidence_json.as_deref()?).ok()?;
+    let value: serde_json::Value = serde_json::from_str(run.evidence_json.as_deref()?).ok()?;
     Some(EvidenceSummaryDto {
         run_id: run.id.clone(),
         started_at: run.started_at,
         mode: value["mode"].as_str().unwrap_or_default().to_string(),
-        trust_level: value["trust"]["level"].as_str().unwrap_or_default().to_string(),
+        trust_level: value["trust"]["level"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         passed: value["verdict"]["passed"].as_bool().unwrap_or(false),
         reason: value["verdict"]["reason"].as_str().map(str::to_string),
         sha256: value["sha256"].as_str().unwrap_or_default().to_string(),
@@ -520,7 +522,9 @@ fn build_list(store: &Store, params: &ListParams, now: i64) -> ShanResult<IssueL
                 store,
                 &issue,
                 stuck,
-                blocked.get(&(issue.repo.clone(), issue.fingerprint.clone())).copied(),
+                blocked
+                    .get(&(issue.repo.clone(), issue.fingerprint.clone()))
+                    .copied(),
                 now,
             )?
             .is_none()
@@ -1736,7 +1740,6 @@ mod tests {
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 
-
     #[tokio::test]
     async fn deployment_and_recovery_status_follow_event_evidence() {
         // deployed（窗口未满）→ observing
@@ -1763,8 +1766,16 @@ mod tests {
         let (dir, state) = test_state();
         let seed = seed(&state.store);
         for (fp, kind, detail) in [
-            (&seed.detail, "deployment", "fix_deployed env=prod release=aaaa fix=bbbb"),
-            (&seed.detail, "recovery", "recovered window=7d envs=prod:aaaa@1 fix=bbbb sha256=cc"),
+            (
+                &seed.detail,
+                "deployment",
+                "fix_deployed env=prod release=aaaa fix=bbbb",
+            ),
+            (
+                &seed.detail,
+                "recovery",
+                "recovered window=7d envs=prod:aaaa@1 fix=bbbb sha256=cc",
+            ),
         ] {
             state
                 .store
@@ -1786,9 +1797,11 @@ mod tests {
         let app = build_app(state);
         let value = json_body(get(&app, &format!("/api/v1/issues/{}", seed.detail)).await).await;
         assert_eq!(value["recovery_status"].as_str(), Some("recovered"));
-        let other_value =
-            json_body(get(&app, &format!("/api/v1/issues/{other}")).await).await;
-        assert_eq!(other_value["deployment_status"].as_str(), Some("not_deployed"));
+        let other_value = json_body(get(&app, &format!("/api/v1/issues/{other}")).await).await;
+        assert_eq!(
+            other_value["deployment_status"].as_str(),
+            Some("not_deployed")
+        );
         drop(dir);
     }
 

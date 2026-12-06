@@ -36,11 +36,7 @@ const ORACLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/agent-ssh-oracle.mjs"
 ));
-const CASES: [&str; 3] = [
-    "profile-unicode",
-    "audit-timestamp",
-    "sftp-premature-eof",
-];
+const CASES: [&str; 3] = ["profile-unicode", "audit-timestamp", "sftp-premature-eof"];
 const USAGE: &str = "usage: nuwa benchmark historical --source <agent-ssh repo> --output <NEW JSON> \
 [--case profile-unicode|audit-timestamp|sftp-premature-eof] \
 [--provider faux|zai|anthropic] [--model <id>] [--max-turns N] [--max-tokens N] \
@@ -65,10 +61,8 @@ impl Options {
         let mut max_tokens = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
-            let mut value = |name: &str| {
-                args.next()
-                    .with_context(|| format!("{name} needs a value"))
-            };
+            let mut value =
+                |name: &str| args.next().with_context(|| format!("{name} needs a value"));
             match flag.as_str() {
                 "--source" | "--output" | "--case" => {
                     let slot = match flag.as_str() {
@@ -97,7 +91,9 @@ impl Options {
                     match &mut provider {
                         repair::ProviderKind::Anthropic { model: slot }
                         | repair::ProviderKind::Zai { model: slot, .. } => *slot = Some(model),
-                        repair::ProviderKind::Faux => bail!("--model requires --provider zai|anthropic"),
+                        repair::ProviderKind::Faux => {
+                            bail!("--model requires --provider zai|anthropic")
+                        }
                     }
                 }
                 "--max-turns" => {
@@ -284,7 +280,10 @@ impl Trial {
                 self.status == "delivered"
                     && self.candidate_green == Some(true)
                     && self.delivery_ok
-                    && self.commit_sha.as_deref().is_some_and(|sha| hex_digest(sha, 40))
+                    && self
+                        .commit_sha
+                        .as_deref()
+                        .is_some_and(|sha| hex_digest(sha, 40))
             } else {
                 self.status == "rejected"
                     && self.candidate_green == Some(false)
@@ -302,8 +301,14 @@ fn hex_digest(value: &str, length: usize) -> bool {
 fn classify_prepare_error(error: &anyhow::Error) -> &'static str {
     let text = format!("{error:#}");
     for (needle, code) in [
-        ("owner oracle baseline: expected exit 1, got Some(2)", "owner_baseline_blocked"),
-        ("owner oracle baseline: expected exit 1, got Some(0)", "owner_baseline_green"),
+        (
+            "owner oracle baseline: expected exit 1, got Some(2)",
+            "owner_baseline_blocked",
+        ),
+        (
+            "owner oracle baseline: expected exit 1, got Some(0)",
+            "owner_baseline_green",
+        ),
         ("owner oracle baseline", "owner_baseline_failed"),
         ("lockfile", "lockfile_invalid"),
         ("could not execute", "check_could_not_execute"),
@@ -329,16 +334,19 @@ fn digest(bytes: &[u8]) -> String {
 
 fn path_text(path: &Path) -> anyhow::Result<String> {
     let text = path.to_str().context("non UTF-8 path")?;
-    Ok(text.strip_prefix(r"\\?\").unwrap_or(text).replace('\\', "/"))
+    Ok(text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(text)
+        .replace('\\', "/"))
 }
 
-fn child_environment(
-    root: &Path,
-    input: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+fn child_environment(root: &Path, input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT"] {
-        if let Some((_, value)) = input.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
+        if let Some((_, value)) = input
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
             env.insert(key.into(), value.clone());
         }
     }
@@ -407,7 +415,10 @@ async fn local_git(
     ];
     flags.extend_from_slice(args);
     let output = git_ops::run_process("git", &flags, repo, timeout, Some(env)).await?;
-    ensure!(output.success && !output.timed_out, "local Git query failed");
+    ensure!(
+        output.success && !output.timed_out,
+        "local Git query failed"
+    );
     Ok(output.stdout.trim().to_string())
 }
 
@@ -439,16 +450,20 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
         repair::ProviderKind::Faux => {}
     }
     let (provider_label, model_label) = crate::provider_meta(&options.provider);
-    let tools = tempfile::Builder::new().prefix("nuwa-historical-").tempdir()?;
+    let tools = tempfile::Builder::new()
+        .prefix("nuwa-historical-")
+        .tempdir()?;
     let env = prepare_environment(tools.path())?;
     let given = std::fs::canonicalize(&options.source).context("historical source unavailable")?;
-    let source = std::fs::canonicalize(local_git(
-        &given,
-        &["rev-parse", "--show-toplevel"],
-        &env,
-        Duration::from_secs(30),
-    )
-    .await?)?;
+    let source = std::fs::canonicalize(
+        local_git(
+            &given,
+            &["rev-parse", "--show-toplevel"],
+            &env,
+            Duration::from_secs(30),
+        )
+        .await?,
+    )?;
     let parent = std::fs::canonicalize(
         options
             .output
@@ -475,19 +490,33 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
     let started = crate::now_ms();
     let mut results = Vec::new();
     let outcome = async {
-        let head = local_git(&source, &["rev-parse", "HEAD"], &env, Duration::from_secs(30))
-            .await?;
+        let head = local_git(
+            &source,
+            &["rev-parse", "HEAD"],
+            &env,
+            Duration::from_secs(30),
+        )
+        .await?;
         ensure!(
-            local_git(&source, &["status", "--porcelain"], &env, Duration::from_secs(30))
-                .await?
-                .is_empty(),
+            local_git(
+                &source,
+                &["status", "--porcelain"],
+                &env,
+                Duration::from_secs(30)
+            )
+            .await?
+            .is_empty(),
             "historical source is dirty"
         );
         for case in &options.cases {
             for variant in variants_for(&options.provider) {
                 println!(
                     "historical : {case}/{variant} — {}",
-                    if live { "live model, local delivery" } else { "offline pipeline" }
+                    if live {
+                        "live model, local delivery"
+                    } else {
+                        "offline pipeline"
+                    }
                 );
                 results.push(
                     run_isolated_case(
@@ -505,12 +534,22 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
         }
         ensure!(
-            local_git(&source, &["rev-parse", "HEAD"], &env, Duration::from_secs(30))
-                .await?
+            local_git(
+                &source,
+                &["rev-parse", "HEAD"],
+                &env,
+                Duration::from_secs(30)
+            )
+            .await?
                 == head
-                && local_git(&source, &["status", "--porcelain"], &env, Duration::from_secs(30))
-                    .await?
-                    .is_empty(),
+                && local_git(
+                    &source,
+                    &["status", "--porcelain"],
+                    &env,
+                    Duration::from_secs(30)
+                )
+                .await?
+                .is_empty(),
             "source changed during historical replay"
         );
         Ok::<(), anyhow::Error>(())
@@ -575,7 +614,11 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
     println!(
         "historical : {} — {}",
         if passed {
-            if live { "completed" } else { "passed" }
+            if live {
+                "completed"
+            } else {
+                "passed"
+            }
         } else {
             "blocked/failed"
         },
@@ -741,7 +784,10 @@ pub async fn worker(args: Vec<String>) -> anyhow::Result<()> {
     // guard policy (and child interpreters) refuse; keep the plain spelling.
     let pack = PathBuf::from(path_text(&std::fs::canonicalize(&args[0])?)?);
     let source = PathBuf::from(path_text(&std::fs::canonicalize(&args[1])?)?);
-    ensure!(!pack.starts_with(&source), "historical fixture must be isolated");
+    ensure!(
+        !pack.starts_with(&source),
+        "historical fixture must be isolated"
+    );
     let variant = args[2].clone();
     let mut provider = repair::ProviderKind::Faux;
     let mut max_turns = 30u32;
@@ -783,7 +829,10 @@ pub async fn worker(args: Vec<String>) -> anyhow::Result<()> {
         live != matches!(provider, repair::ProviderKind::Faux),
         "live variant and provider disagree"
     );
-    ensure!(!live || max_tokens.is_some(), "live worker requires --max-tokens");
+    ensure!(
+        !live || max_tokens.is_some(),
+        "live worker requires --max-tokens"
+    );
     let manifest: Manifest = serde_json::from_slice(&std::fs::read(pack.join("manifest.json"))?)?;
     manifest.validate()?;
     let mut row = Trial::new(&manifest.case, &variant);
@@ -794,14 +843,7 @@ pub async fn worker(args: Vec<String>) -> anyhow::Result<()> {
     row.max_tokens = max_tokens;
     row.stage = "fixture".into();
     if worker_inner(
-        &pack,
-        &source,
-        manifest,
-        &provider,
-        max_turns,
-        max_tokens,
-        live,
-        &mut row,
+        &pack, &source, manifest, &provider, max_turns, max_tokens, live, &mut row,
     )
     .await
     .is_err()
@@ -849,7 +891,10 @@ async fn worker_inner(
     row: &mut Trial,
 ) -> anyhow::Result<()> {
     let repo = pack.join("repo");
-    ensure!(!repo.join(".git").exists(), "fixture must not carry Git history");
+    ensure!(
+        !repo.join(".git").exists(),
+        "fixture must not carry Git history"
+    );
     let replacement = std::fs::read(pack.join("reference.txt"))?;
     ensure!(
         digest(&replacement) == manifest.reference_file_sha256
@@ -914,7 +959,10 @@ async fn worker_inner(
             "protected_inputs": [".nuwa-benchmark/oracle.mjs"]
         }
     });
-    std::fs::write(repo.join("nuwa.repo.json"), serde_json::to_vec_pretty(&config)?)?;
+    std::fs::write(
+        repo.join("nuwa.repo.json"),
+        serde_json::to_vec_pretty(&config)?,
+    )?;
     row.stage = "fixture_git".into();
     git_ops::git(&repo, &["init", "-b", "main"])?;
     git_ops::git(&repo, &["add", "-A"])?;
@@ -1010,7 +1058,10 @@ async fn run_pipeline(
     };
     let config = owner.instructions.clone();
     let base = git_ops::git(repo, &["rev-parse", "HEAD"])?;
-    ensure!(git_ops::git(repo, &["remote"])?.is_empty(), "historical fixture must have no remotes");
+    ensure!(
+        git_ops::git(repo, &["remote"])?.is_empty(),
+        "historical fixture must have no remotes"
+    );
     let before = git_ops::git(repo, &["show-ref", "--heads"])?;
     let script = if live {
         None
@@ -1052,7 +1103,9 @@ async fn run_pipeline(
         let usage = Arc::clone(&usage);
         let cap_hit = Arc::clone(&cap_hit);
         Some(Arc::new(move |progress: repair::RepairProgress| {
-            *usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = progress;
+            *usage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = progress;
             if max_tokens.is_some_and(|cap| {
                 progress
                     .uncached_tokens
@@ -1146,7 +1199,10 @@ async fn run_pipeline(
                 && digest(&std::fs::read(repo.join(&manifest.source_file))?)
                     == manifest.base_file_sha256
         });
-        ensure!(row.payload_applied == Some(true), "scripted tool payload did not execute");
+        ensure!(
+            row.payload_applied == Some(true),
+            "scripted tool payload did not execute"
+        );
     }
     row.stage = "deliver".into();
     let delivered = pipeline::deliver(pipeline::DeliveryRequest {
@@ -1169,7 +1225,10 @@ async fn run_pipeline(
     .await;
     match delivered {
         Ok(delivered) => {
-            ensure!(delivered.pr_url.is_none(), "historical replay created a remote result");
+            ensure!(
+                delivered.pr_url.is_none(),
+                "historical replay created a remote result"
+            );
             let tree_arg = format!("{}^{{tree}}", delivered.commit);
             let tree = git_ops::git(repo, &["rev-parse", tree_arg.as_str()])?;
             row.candidate_tree = Some(tree);
@@ -1320,11 +1379,29 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).expect("repo dir");
         git_ops::git(&repo, &["init", "-b", "main"]).expect("init");
-        git_ops::git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "base"]).expect("commit");
+        git_ops::git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .expect("commit");
         let store = Arc::new(shanhaijing::Store::open(":memory:").expect("store"));
-        let lease = pipeline::CheckoutLease::acquire(&store, &repo, "historical", None).expect("acquire");
-        assert!(store.checkout_claim_valid(&lease.claim, crate::now_ms()).expect("valid"));
-        assert!(store.renew_checkout_claim(&lease.claim, crate::now_ms(), pipeline::CHECKOUT_TTL_MS).expect("renew"));
+        let lease =
+            pipeline::CheckoutLease::acquire(&store, &repo, "historical", None).expect("acquire");
+        assert!(store
+            .checkout_claim_valid(&lease.claim, crate::now_ms())
+            .expect("valid"));
+        assert!(store
+            .renew_checkout_claim(&lease.claim, crate::now_ms(), pipeline::CHECKOUT_TTL_MS)
+            .expect("renew"));
     }
 
     #[test]
@@ -1364,7 +1441,13 @@ mod tests {
         ] {
             assert!(!env.contains_key(key));
         }
-        assert_eq!(env.get("GIT_NO_REPLACE_OBJECTS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("SSH_MCP_DISABLE_MAIN").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("GIT_NO_REPLACE_OBJECTS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("SSH_MCP_DISABLE_MAIN").map(String::as_str),
+            Some("1")
+        );
     }
 }

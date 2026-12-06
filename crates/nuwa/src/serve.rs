@@ -253,7 +253,12 @@ pub async fn run_serve(args: Vec<String>) -> anyhow::Result<()> {
         .or_else(|| environment.get("GITHUB_TOKEN"))
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty());
-    spawn_reconciler(Arc::clone(&store), sync_token, sync_interval, recovery_window_days);
+    spawn_reconciler(
+        Arc::clone(&store),
+        sync_token,
+        sync_interval,
+        recovery_window_days,
+    );
     spawn_heartbeat_monitor(Arc::clone(&store));
     crate::ci_watch::spawn(Arc::clone(&store));
     let ingest_token = Arc::clone(&state.ingest_token);
@@ -578,8 +583,13 @@ fn spawn_reconciler(
                             ));
                         }
                     }
-                    if let Err(error) =
-                        crate::release_link::reconcile(&store, &token, now_ms(), recovery_window_days).await
+                    if let Err(error) = crate::release_link::reconcile(
+                        &store,
+                        &token,
+                        now_ms(),
+                        recovery_window_days,
+                    )
+                    .await
                     {
                         crate::webhook::emit(crate::webhook::WebhookEvent::new(
                             "sync_error",

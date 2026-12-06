@@ -297,7 +297,10 @@ async fn noop_repro_only_branch_cheat_and_exception_swallow_do_not_fix_the_subje
 async fn candidate_red_rejection_carries_sealed_pack_and_keeps_message() {
     let fixture = Fixture::new(ORACLE, command(), 10, true);
     let context = fixture.prepare().await.expect("snapshot");
-    let error = fixture.verify(&context).await.expect_err("noop must reject");
+    let error = fixture
+        .verify(&context)
+        .await
+        .expect_err("noop must reject");
     assert!(format!("{error:#}").contains("owner oracle candidate: expected exit 0"));
     let rejected = error
         .downcast_ref::<crate::verify::VerificationRejected>()

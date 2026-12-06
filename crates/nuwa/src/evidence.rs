@@ -340,9 +340,7 @@ pub fn cli(args: Vec<String>) -> anyhow::Result<()> {
                 events
                     .iter()
                     .filter(|event| event.kind == kind)
-                    .map(|event| {
-                        serde_json::json!({ "ts_ms": event.ts, "detail": event.detail })
-                    })
+                    .map(|event| serde_json::json!({ "ts_ms": event.ts, "detail": event.detail }))
                     .collect()
             };
             let deployment = kind_events("deployment");
@@ -520,7 +518,13 @@ mod tests {
 
     #[test]
     fn cli_rejects_conflicting_or_incomplete_selectors() {
-        assert!(parse_cli(vec!["--issue".into(), "a".into(), "--run".into(), "b".into()]).is_err());
+        assert!(parse_cli(vec![
+            "--issue".into(),
+            "a".into(),
+            "--run".into(),
+            "b".into()
+        ])
+        .is_err());
         assert!(parse_cli(vec!["--run".into(), "b".into(), "--db".into()]).is_err());
         assert!(parse_cli(vec!["--unknown".into()]).is_err());
     }
@@ -528,7 +532,9 @@ mod tests {
     #[test]
     fn identity_and_delivery_changes_reset_the_digest() {
         let sealed = sample_pack("green").seal();
-        let rebased = sealed.clone().with_delivery("agent/fix/fp".into(), "c0ffee".into());
+        let rebased = sealed
+            .clone()
+            .with_delivery("agent/fix/fp".into(), "c0ffee".into());
         assert!(rebased.sha256.is_empty());
         let sealed_again = rebased.seal();
         assert_ne!(sealed.sha256, sealed_again.sha256);

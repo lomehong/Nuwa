@@ -129,7 +129,9 @@ pub enum RecoveryVerdict {
     /// 窗口内无可信活动：不判定。
     Undecided,
     /// 有部署证据但窗口未满或存在 unknown：仅观察。
-    Observing { deployed: Vec<(String, String, i64)> },
+    Observing {
+        deployed: Vec<(String, String, i64)>,
+    },
     /// 某些环境的最新 release 可证不含修复。
     NotReady {
         not_deployed: Vec<(String, String)>,
@@ -187,7 +189,9 @@ pub(crate) fn recovery_verdict(
     }
 }
 
-type RelationCache = Mutex<std::collections::HashMap<(String, String, String), (ReleaseRelation, std::time::Instant)>>;
+type RelationCache = Mutex<
+    std::collections::HashMap<(String, String, String), (ReleaseRelation, std::time::Instant)>,
+>;
 
 fn relation_cache() -> &'static RelationCache {
     static CACHE: OnceLock<RelationCache> = OnceLock::new();
@@ -217,8 +221,7 @@ async fn resolve_relation(
             }
         }
     }
-    let relation =
-        relation_via_api(slug, fix, release, token, "https://api.github.com").await;
+    let relation = relation_via_api(slug, fix, release, token, "https://api.github.com").await;
     relation_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -230,7 +233,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// serve 周期对账：merged 问题单的部署/恢复事件证据。幂等（同 detail 不重复写）。
@@ -251,11 +258,13 @@ pub async fn reconcile(
         let mut per_env: BTreeMap<String, EnvActivity> = BTreeMap::new();
         for (act_fp, env, release, at) in activity {
             let Some(release) = release else { continue };
-            per_env.entry(env.unwrap_or_else(|| "unknown".into())).or_insert(EnvActivity {
-                fingerprint: act_fp,
-                release_sha: release,
-                observed_at_ms: at,
-            });
+            per_env
+                .entry(env.unwrap_or_else(|| "unknown".into()))
+                .or_insert(EnvActivity {
+                    fingerprint: act_fp,
+                    release_sha: release,
+                    observed_at_ms: at,
+                });
         }
         if per_env.is_empty() {
             continue;
@@ -274,7 +283,9 @@ pub async fn reconcile(
         let verdict = recovery_verdict(merged_at, now, window_days, &per_env, &relations);
         let existing = store.events_for(&fp, 200).map_err(|e| anyhow::anyhow!(e))?;
         let already = |kind: &str, detail: &str| {
-            existing.iter().any(|event| event.kind == kind && event.detail == detail)
+            existing
+                .iter()
+                .any(|event| event.kind == kind && event.detail == detail)
         };
         let mut emit = |kind: &str, detail: &str| -> anyhow::Result<()> {
             if already(kind, detail) {
@@ -391,8 +402,14 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_server_is_unknown() {
-        let got =
-            relation_via_api("acme/app", &fix(), &release(), "token", "http://127.0.0.1:1").await;
+        let got = relation_via_api(
+            "acme/app",
+            &fix(),
+            &release(),
+            "token",
+            "http://127.0.0.1:1",
+        )
+        .await;
         assert_eq!(got, ReleaseRelation::Unknown);
     }
 

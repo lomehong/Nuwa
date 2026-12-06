@@ -325,15 +325,16 @@ async fn verify_legacy(
             inputs_pin: "signal_only".into(),
         },
     );
-    let check_record = |check: &crate::issue::FailingCheck,
-                        base: &CheckOutput,
-                        branch: Option<&CheckOutput>| crate::evidence::CheckRecord {
-        command: check.command.clone(),
-        target: check.target.clone(),
-        timeout_secs: check.timeout_secs,
-        base: snapshot(base),
-        branch: branch.map(snapshot),
-    };
+    let check_record =
+        |check: &crate::issue::FailingCheck, base: &CheckOutput, branch: Option<&CheckOutput>| {
+            crate::evidence::CheckRecord {
+                command: check.command.clone(),
+                target: check.target.clone(),
+                timeout_secs: check.timeout_secs,
+                base: snapshot(base),
+                branch: branch.map(snapshot),
+            }
+        };
 
     let failing_base = run_check(base_dir, &issue.failing_check, &env, secrets).await?;
     let failing = check_record(&issue.failing_check, &failing_base, None);
@@ -361,7 +362,8 @@ async fn verify_legacy(
     let failing = check_record(&issue.failing_check, &failing_base, Some(&failing_branch));
 
     let configured = issue.reproduce_check.as_ref();
-    let (mode, reproduce_base, reproduce_branch, reproduce_record) = if let Some(check) = configured {
+    let (mode, reproduce_base, reproduce_branch, reproduce_record) = if let Some(check) = configured
+    {
         // A configured command may invoke a reproducer the agent added on the
         // branch; make it available in the clean base worktree.
         copy_reproducer_if_present(repo, base_dir)?;
@@ -417,7 +419,10 @@ async fn verify_legacy(
                 return Err(reject(
                     pack,
                     "timed_out",
-                    format!("reproduce_check timed out on branch:\n{}", branch_out.output),
+                    format!(
+                        "reproduce_check timed out on branch:\n{}",
+                        branch_out.output
+                    ),
                 ));
             }
             if !branch_out.ok {
@@ -1313,7 +1318,6 @@ mod tests {
         assert!(!failing.base.ok);
         assert!(failing.branch.as_ref().is_some_and(|branch| !branch.ok));
         assert_eq!(rejected.pack.sha256.len(), 64);
-
     }
 
     #[tokio::test]

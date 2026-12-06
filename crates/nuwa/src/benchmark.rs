@@ -677,13 +677,9 @@ mod tests {
 
     #[tokio::test]
     async fn historical_cli_live_requires_an_explicit_token_budget() {
-        let error = run(vec![
-            "historical".into(),
-            "--provider".into(),
-            "zai".into(),
-        ])
-        .await
-        .expect_err("live providers must declare a soft cap");
+        let error = run(vec!["historical".into(), "--provider".into(), "zai".into()])
+            .await
+            .expect_err("live providers must declare a soft cap");
         assert!(format!("{error:#}").contains("max-tokens"));
     }
 

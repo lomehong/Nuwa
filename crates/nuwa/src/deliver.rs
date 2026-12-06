@@ -2538,7 +2538,10 @@ mod tests {
     async fn successful_delivery_reports_and_writes_sealed_evidence_pack() {
         let fixture = DeliveryFixture::new().await;
         let api = FakeGitHub::new(ApiMode::Success);
-        let delivered = fixture.deliver(&api, true, true, None).await.expect("delivery");
+        let delivered = fixture
+            .deliver(&api, true, true, None)
+            .await
+            .expect("delivery");
         assert_eq!(delivered.evidence_sha256.len(), 64);
         let path = fixture
             .dir

@@ -1071,7 +1071,16 @@ impl Store {
                       ORDER BY started_at DESC, id DESC LIMIT 1)
                  FROM issues WHERE fingerprint = ?1",
                 [&fp],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .map(Some)
             .or_else(|e| match e {
@@ -1079,8 +1088,14 @@ impl Store {
                 other => Err(other),
             })?;
 
-        let Some((state, occurrences, cooldown_until, current_severity, state_changed_at, commit_sha)) =
-            existing
+        let Some((
+            state,
+            occurrences,
+            cooldown_until,
+            current_severity,
+            state_changed_at,
+            commit_sha,
+        )) = existing
         else {
             tx.execute(
                 "INSERT INTO issues(fingerprint, title, language, severity, state, occurrences, first_seen, last_seen, cooldown_until, repo, stack_sample, log_sample)
@@ -7236,7 +7251,12 @@ mod tests {
                 },
             )
             .expect("commit");
-        for to in [State::Triggered, State::Fixing, State::PrOpen, State::Merged] {
+        for to in [
+            State::Triggered,
+            State::Fixing,
+            State::PrOpen,
+            State::Merged,
+        ] {
             store.set_state(&fp, to, t0, None).expect("state");
         }
         fp
@@ -7252,7 +7272,12 @@ mod tests {
         sig.release_sha = Some("a".repeat(40));
         sig.environment = Some("prod".into());
         match store
-            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::NotIncluded)
+            .report_signal_attested(
+                &sig,
+                t0 + 10,
+                Some("owner-import"),
+                ReleaseRelation::NotIncluded,
+            )
             .expect("report")
         {
             ReportOutcome::PreDeploy { occurrences, .. } => assert_eq!(occurrences, 2),
@@ -7284,13 +7309,21 @@ mod tests {
         let mut sig = signal();
         sig.release_sha = Some("a".repeat(40));
         match store
-            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::Included)
+            .report_signal_attested(
+                &sig,
+                t0 + 10,
+                Some("owner-import"),
+                ReleaseRelation::Included,
+            )
             .expect("report")
         {
             ReportOutcome::Regression { occurrences, .. } => assert_eq!(occurrences, 2),
             other => panic!("expected Regression, got {other:?}"),
         }
-        assert!(store.ready_issue(t0 + 20).expect("ready").is_some(), "reopened");
+        assert!(
+            store.ready_issue(t0 + 20).expect("ready").is_some(),
+            "reopened"
+        );
         let latest = store.events_for(&fp, 5).expect("events").remove(0);
         assert_eq!(latest.kind, "state_changed");
         assert!(latest.detail.contains("fix deployed"), "{}", latest.detail);
@@ -7311,7 +7344,10 @@ mod tests {
             ReportOutcome::Regression { .. } => {}
             other => panic!("expected Regression, got {other:?}"),
         }
-        assert!(store.ready_issue(t0 + 20).expect("ready").is_some(), "reopened");
+        assert!(
+            store.ready_issue(t0 + 20).expect("ready").is_some(),
+            "reopened"
+        );
     }
 
     #[test]
@@ -11848,7 +11884,12 @@ mod repo_tests {
                 },
             )
             .expect("commit");
-        for to in [State::Triggered, State::Fixing, State::PrOpen, State::Merged] {
+        for to in [
+            State::Triggered,
+            State::Fixing,
+            State::PrOpen,
+            State::Merged,
+        ] {
             store.set_state(&fp, to, t0, None).expect("state");
         }
         let ops = store.merged_operations().expect("ops");
@@ -11860,7 +11901,12 @@ mod repo_tests {
         sig.environment = Some("prod".into());
         sig.observed_at = Some(t0 + 5);
         store
-            .report_signal_attested(&sig, t0 + 10, Some("owner-import"), ReleaseRelation::Included)
+            .report_signal_attested(
+                &sig,
+                t0 + 10,
+                Some("owner-import"),
+                ReleaseRelation::Included,
+            )
             .expect("report");
         let rows = store
             .trusted_release_activity("example.com/spike-target", t0)

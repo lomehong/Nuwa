@@ -157,7 +157,12 @@ pub(crate) fn delivery_blocked_index(
     Ok(store
         .pending_delivery_summaries()?
         .into_iter()
-        .map(|summary| ((summary.repo, summary.fingerprint), summary.oldest_created_at))
+        .map(|summary| {
+            (
+                (summary.repo, summary.fingerprint),
+                summary.oldest_created_at,
+            )
+        })
         .collect())
 }
 
@@ -570,11 +575,22 @@ mod tests {
     fn delivery_blocked_needs_age_and_a_non_terminal_state() {
         let now = 10 * DELIVERY_BLOCKED_AFTER_MS;
         assert!(!delivery_blocked(None, "fixing", now));
-        assert!(!delivery_blocked(Some(now - DELIVERY_BLOCKED_AFTER_MS + 1), "fixing", now));
-        assert!(delivery_blocked(Some(now - DELIVERY_BLOCKED_AFTER_MS), "fixing", now));
+        assert!(!delivery_blocked(
+            Some(now - DELIVERY_BLOCKED_AFTER_MS + 1),
+            "fixing",
+            now
+        ));
+        assert!(delivery_blocked(
+            Some(now - DELIVERY_BLOCKED_AFTER_MS),
+            "fixing",
+            now
+        ));
         assert!(delivery_blocked(Some(0), "new", now));
         for state in ["merged", "ignored"] {
-            assert!(!delivery_blocked(Some(0), state, now), "{state} keeps evidence but is terminal");
+            assert!(
+                !delivery_blocked(Some(0), state, now),
+                "{state} keeps evidence but is terminal"
+            );
         }
     }
 

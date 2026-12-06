@@ -111,7 +111,9 @@ struct ClaimGuard<'a> {
 impl Drop for ClaimGuard<'_> {
     fn drop(&mut self) {
         if crate::deliver::ensure_delivery_owned(self.store, &self.claim).is_ok() {
-            let _ = self.store.release_delivery_claim(&self.claim, crate::now_ms());
+            let _ = self
+                .store
+                .release_delivery_claim(&self.claim, crate::now_ms());
         }
     }
 }
@@ -144,7 +146,11 @@ where
     };
     let prefetched = match precheck {
         Ok(found) => found,
-        Err(_) => return RecoveryOutcome::Refused { reason: "github_lookup_failed" },
+        Err(_) => {
+            return RecoveryOutcome::Refused {
+                reason: "github_lookup_failed",
+            }
+        }
     };
     enum Plan {
         Release,
@@ -153,13 +159,25 @@ where
     let plan = match (attested_url, prefetched) {
         (None, None) => Plan::Release,
         (None, Some(pr)) if pr.matches(&delivery.head_sha, &delivery.base) => Plan::Adopt(pr),
-        (None, Some(_)) => return RecoveryOutcome::Refused { reason: "pr_head_base_mismatch" },
-        (Some(_), None) => return RecoveryOutcome::Refused { reason: "no_pr_at_attested_head" },
+        (None, Some(_)) => {
+            return RecoveryOutcome::Refused {
+                reason: "pr_head_base_mismatch",
+            }
+        }
+        (Some(_), None) => {
+            return RecoveryOutcome::Refused {
+                reason: "no_pr_at_attested_head",
+            }
+        }
         (Some(_), Some(pr)) if !pr.matches(&delivery.head_sha, &delivery.base) => {
-            return RecoveryOutcome::Refused { reason: "pr_head_base_mismatch" };
+            return RecoveryOutcome::Refused {
+                reason: "pr_head_base_mismatch",
+            };
         }
         (Some(url), Some(pr)) if pr.url != url => {
-            return RecoveryOutcome::Refused { reason: "attested_url_mismatch" };
+            return RecoveryOutcome::Refused {
+                reason: "attested_url_mismatch",
+            };
         }
         (Some(_), Some(pr)) => Plan::Adopt(pr),
     };
@@ -182,7 +200,9 @@ where
     match (reconciled, adopted_url) {
         (Ok(true), Some(pr_url)) => RecoveryOutcome::Adopted { pr_url },
         (Ok(true), None) => RecoveryOutcome::ReleasedNoPr,
-        _ => RecoveryOutcome::Refused { reason: "reconciliation_inconclusive" },
+        _ => RecoveryOutcome::Refused {
+            reason: "reconciliation_inconclusive",
+        },
     }
 }
 
@@ -190,8 +210,8 @@ where
 /// `repo` field, exactly like the runner's claim filter.
 pub(crate) fn repo_identity(repo: &std::path::Path) -> anyhow::Result<String> {
     let path = repo.join("nuwa.repo.json");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text).context("parse nuwa.repo.json")?;
     value
         .get("repo")
@@ -204,14 +224,21 @@ pub(crate) fn repo_identity(repo: &std::path::Path) -> anyhow::Result<String> {
 
 fn branch_listing(repo: &std::path::Path) -> Vec<(String, String)> {
     // Read-only view of the retained agent branches; failure is not fatal.
-    git_ops::git(repo, &["for-each-ref", "refs/heads/agent/fix", "--format=%(refname:short) %(objectname)"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (name, sha) = line.split_once(' ')?;
-            Some((name.to_string(), sha.to_string()))
-        })
-        .collect()
+    git_ops::git(
+        repo,
+        &[
+            "for-each-ref",
+            "refs/heads/agent/fix",
+            "--format=%(refname:short) %(objectname)",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| {
+        let (name, sha) = line.split_once(' ')?;
+        Some((name.to_string(), sha.to_string()))
+    })
+    .collect()
 }
 
 fn print_list(
@@ -238,7 +265,10 @@ fn print_list(
                 "name": name, "tip": sha,
             })).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
         return;
     }
     if pending.is_empty() {
@@ -363,8 +393,8 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
         .clone()
         .context("NUWA_GITHUB_TOKEN is required to verify the remote state")?;
     let origin = git_ops::git(&repo, &["remote", "get-url", "origin"])?;
-    let slug = deliver::parse_github_slug(&origin)
-        .context("parse GitHub owner/repo from origin")?;
+    let slug =
+        deliver::parse_github_slug(&origin).context("parse GitHub owner/repo from origin")?;
     let now = crate::now_ms();
     let claim = store
         .claim_delivery_by_id(&identity, &id, "recover", now, pipeline::CHECKOUT_TTL_MS)?
@@ -391,7 +421,9 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
         delivery_max_attempts(),
         || async move {
             if !push {
-                anyhow::bail!("remote cleanup disabled; rerun with --push once the orphan branch is reviewed");
+                anyhow::bail!(
+                    "remote cleanup disabled; rerun with --push once the orphan branch is reviewed"
+                );
             }
             git_ops::delete_remote_branch_if_matches(
                 &repo_dir,
@@ -414,7 +446,10 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
         trace::Decision {
             stage: "recovery",
             decision: outcome.line(),
-            reason: options.reason.as_deref().unwrap_or("owner-attested recovery"),
+            reason: options
+                .reason
+                .as_deref()
+                .unwrap_or("owner-attested recovery"),
             details: serde_json::json!({
                 "delivery_id": delivery.id,
                 "attestation": attestation_label,
@@ -425,7 +460,9 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
     match &outcome {
         RecoveryOutcome::Adopted { pr_url } => println!("adopted    : {id} — {pr_url}"),
         RecoveryOutcome::ReleasedNoPr => {
-            println!("released   : {id} — definitive no PR; branch cleanup verified where applicable")
+            println!(
+                "released   : {id} — definitive no PR; branch cleanup verified where applicable"
+            )
         }
         RecoveryOutcome::Refused { reason } => {
             anyhow::bail!("recovery refused: {reason}; all evidence retained")
@@ -463,7 +500,10 @@ mod tests {
             head_sha: HEAD.into(),
             now,
         };
-        let seed = store.claim_delivery(&start, "seed", 60_000).expect("seed").expect("won");
+        let seed = store
+            .claim_delivery(&start, "seed", 60_000)
+            .expect("seed")
+            .expect("won");
         assert!(store.release_delivery_claim(&seed, now).expect("release"));
         store
             .claim_delivery_by_id(REPO, "recover-delivery", "recover", now, 60_000)
@@ -472,7 +512,13 @@ mod tests {
     }
 
     fn pr(url: &str, head: &str, base: &str) -> RecoveredPullRequest {
-        RecoveredPullRequest { url: url.into(), number: 7, head_sha: head.into(), base_ref: base.into(), created_at_ms: None }
+        RecoveredPullRequest {
+            url: url.into(),
+            number: 7,
+            head_sha: head.into(),
+            base_ref: base.into(),
+            created_at_ms: None,
+        }
     }
 
     fn state_of(store: &Store, id: &str) -> Option<DeliveryState> {
@@ -491,21 +537,28 @@ mod tests {
             block_transition(None, Some("delivery:d1")),
             Some(BlockTransition::Blocked("delivery:d1".into()))
         );
-        assert_eq!(block_transition(Some("delivery:d1"), Some("delivery:d1")), None);
+        assert_eq!(
+            block_transition(Some("delivery:d1"), Some("delivery:d1")),
+            None
+        );
         assert_eq!(
             block_transition(Some("delivery:d1"), Some("branch:agent/fix/x")),
             Some(BlockTransition::Blocked("branch:agent/fix/x".into()))
         );
-        assert_eq!(block_transition(Some("branch:agent/fix/x"), None), Some(BlockTransition::Resumed));
-        assert_eq!(block_transition(None, None), None, "repeated idle is silent");
+        assert_eq!(
+            block_transition(Some("branch:agent/fix/x"), None),
+            Some(BlockTransition::Resumed)
+        );
+        assert_eq!(
+            block_transition(None, None),
+            None,
+            "repeated idle is silent"
+        );
     }
 
     #[test]
     fn cli_requires_one_mode_and_matching_attestation() {
-        let base = vec![
-            "--repo".to_string(),
-            "checkout".to_string(),
-        ];
+        let base = vec!["--repo".to_string(), "checkout".to_string()];
         assert!(parse_options(base.clone()).is_err(), "no mode is refused");
         let mut list = base.clone();
         list.push("--list".into());
@@ -513,10 +566,16 @@ mod tests {
         assert!(parsed.list_mode && parsed.delivery.is_none());
         let mut both = base.clone();
         both.extend(["--list".into(), "--delivery".into(), "d".into()]);
-        assert!(parse_options(both).is_err(), "list and delivery are exclusive");
+        assert!(
+            parse_options(both).is_err(),
+            "list and delivery are exclusive"
+        );
         let mut no_attest = base.clone();
         no_attest.extend(["--delivery".into(), "d".into()]);
-        assert!(parse_options(no_attest).is_err(), "delivery needs attestation");
+        assert!(
+            parse_options(no_attest).is_err(),
+            "delivery needs attestation"
+        );
         let mut conflicting = base.clone();
         conflicting.extend([
             "--delivery".into(),
@@ -525,9 +584,17 @@ mod tests {
             "--attest-pr".into(),
             "https://example/pull/1".into(),
         ]);
-        assert!(parse_options(conflicting).is_err(), "attestations are exclusive");
+        assert!(
+            parse_options(conflicting).is_err(),
+            "attestations are exclusive"
+        );
         let mut absent = base;
-        absent.extend(["--delivery".into(), "d".into(), "--attest-absent".into(), "--push".into()]);
+        absent.extend([
+            "--delivery".into(),
+            "d".into(),
+            "--attest-absent".into(),
+            "--push".into(),
+        ]);
         let parsed = parse_options(absent).expect("absent attestation");
         assert!(parsed.push);
         assert!(matches!(parsed.attestation, Some(Attestation::Absent)));
@@ -536,19 +603,40 @@ mod tests {
     #[test]
     fn repo_identity_comes_from_the_instruction_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(repo_identity(dir.path()).is_err(), "missing file is refused");
-        std::fs::write(dir.path().join("nuwa.repo.json"), r#"{"repo":"  example.com/app  "}"#)
-            .expect("write");
-        assert_eq!(repo_identity(dir.path()).expect("identity"), "example.com/app");
+        assert!(
+            repo_identity(dir.path()).is_err(),
+            "missing file is refused"
+        );
+        std::fs::write(
+            dir.path().join("nuwa.repo.json"),
+            r#"{"repo":"  example.com/app  "}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            repo_identity(dir.path()).expect("identity"),
+            "example.com/app"
+        );
         std::fs::write(dir.path().join("nuwa.repo.json"), r#"{}"#).expect("write");
-        assert!(repo_identity(dir.path()).is_err(), "blank identity is refused");
+        assert!(
+            repo_identity(dir.path()).is_err(),
+            "blank identity is refused"
+        );
     }
 
     #[tokio::test]
     async fn absent_with_definitive_no_pr_and_clean_cleanup_releases_the_repo() {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
-        let outcome = attest_recovery(&store, claim, Ok(None), &Attestation::Absent, "example/app", 3, || async { Ok(()) }).await;
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(None),
+            &Attestation::Absent,
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
         assert_eq!(outcome, RecoveryOutcome::ReleasedNoPr);
         assert!(store.pending_deliveries(REPO).expect("pending").is_empty());
     }
@@ -558,9 +646,22 @@ mod tests {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
         let id = claim.delivery.id.clone();
-        let outcome = attest_recovery(&store, claim, Ok(None), &Attestation::Absent, "example/app", 3,
-            || async { anyhow::bail!("refused") }).await;
-        assert_eq!(outcome, RecoveryOutcome::Refused { reason: "reconciliation_inconclusive" });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(None),
+            &Attestation::Absent,
+            "example/app",
+            3,
+            || async { anyhow::bail!("refused") },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Refused {
+                reason: "reconciliation_inconclusive"
+            }
+        );
         assert_eq!(state_of(&store, &id), Some(DeliveryState::Ambiguous));
     }
 
@@ -568,9 +669,22 @@ mod tests {
     async fn absent_adopts_a_pr_found_at_the_verified_head() {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
-        let outcome = attest_recovery(&store, claim, Ok(Some(pr(PR_URL, HEAD, BASE))), &Attestation::Absent,
-            "example/app", 3, || async { anyhow::bail!("must not delete") }).await;
-        assert_eq!(outcome, RecoveryOutcome::Adopted { pr_url: PR_URL.into() });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(Some(pr(PR_URL, HEAD, BASE))),
+            &Attestation::Absent,
+            "example/app",
+            3,
+            || async { anyhow::bail!("must not delete") },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Adopted {
+                pr_url: PR_URL.into()
+            }
+        );
     }
 
     #[tokio::test]
@@ -578,28 +692,70 @@ mod tests {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
         let id = claim.delivery.id.clone();
-        let outcome = attest_recovery(&store, claim, Ok(Some(pr(PR_URL, "ffff", BASE))), &Attestation::Absent,
-            "example/app", 3, || async { Ok(()) }).await;
-        assert_eq!(outcome, RecoveryOutcome::Refused { reason: "pr_head_base_mismatch" });
-        assert!(state_of(&store, &id).is_some(), "delivery evidence must stay pending");
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(Some(pr(PR_URL, "ffff", BASE))),
+            &Attestation::Absent,
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Refused {
+                reason: "pr_head_base_mismatch"
+            }
+        );
+        assert!(
+            state_of(&store, &id).is_some(),
+            "delivery evidence must stay pending"
+        );
     }
 
     #[tokio::test]
     async fn absent_refuses_on_lookup_failure() {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
-        let outcome = attest_recovery(&store, claim, Err(anyhow::anyhow!("offline")), &Attestation::Absent,
-            "example/app", 3, || async { Ok(()) }).await;
-        assert_eq!(outcome, RecoveryOutcome::Refused { reason: "github_lookup_failed" });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Err(anyhow::anyhow!("offline")),
+            &Attestation::Absent,
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Refused {
+                reason: "github_lookup_failed"
+            }
+        );
     }
 
     #[tokio::test]
     async fn attested_url_adopts_only_that_exact_pr() {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
-        let outcome = attest_recovery(&store, claim, Ok(Some(pr(PR_URL, HEAD, BASE))),
-            &Attestation::Pr { url: PR_URL.into() }, "example/app", 3, || async { Ok(()) }).await;
-        assert_eq!(outcome, RecoveryOutcome::Adopted { pr_url: PR_URL.into() });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(Some(pr(PR_URL, HEAD, BASE))),
+            &Attestation::Pr { url: PR_URL.into() },
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Adopted {
+                pr_url: PR_URL.into()
+            }
+        );
     }
 
     #[tokio::test]
@@ -607,17 +763,43 @@ mod tests {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
         let other = "https://github.com/example/app/pull/9";
-        let outcome = attest_recovery(&store, claim, Ok(Some(pr(other, HEAD, BASE))),
-            &Attestation::Pr { url: PR_URL.into() }, "example/app", 3, || async { Ok(()) }).await;
-        assert_eq!(outcome, RecoveryOutcome::Refused { reason: "attested_url_mismatch" });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(Some(pr(other, HEAD, BASE))),
+            &Attestation::Pr { url: PR_URL.into() },
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Refused {
+                reason: "attested_url_mismatch"
+            }
+        );
     }
 
     #[tokio::test]
     async fn attested_url_without_any_pr_is_refused() {
         let store = Store::open(":memory:").expect("store");
         let claim = claimed_delivery(&store);
-        let outcome = attest_recovery(&store, claim, Ok(None),
-            &Attestation::Pr { url: PR_URL.into() }, "example/app", 3, || async { Ok(()) }).await;
-        assert_eq!(outcome, RecoveryOutcome::Refused { reason: "no_pr_at_attested_head" });
+        let outcome = attest_recovery(
+            &store,
+            claim,
+            Ok(None),
+            &Attestation::Pr { url: PR_URL.into() },
+            "example/app",
+            3,
+            || async { Ok(()) },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Refused {
+                reason: "no_pr_at_attested_head"
+            }
+        );
     }
 }

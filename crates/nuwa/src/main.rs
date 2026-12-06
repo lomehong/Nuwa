@@ -336,14 +336,13 @@ async fn run_ingest(args: Vec<String>) -> anyhow::Result<()> {
         } else {
             shanhaijing::ReleaseRelation::Unknown
         };
-        let line =
-            report_one_attested(&store, signal, now, trusted_source.as_deref(), relation)
-                .with_context(|| {
-                    format!(
-                        "ingest stopped after {index}/{} signals; earlier receipts remain committed",
-                        signals.len()
-                    )
-                })?;
+        let line = report_one_attested(&store, signal, now, trusted_source.as_deref(), relation)
+            .with_context(|| {
+                format!(
+                    "ingest stopped after {index}/{} signals; earlier receipts remain committed",
+                    signals.len()
+                )
+            })?;
         println!("{line}");
     }
     if let Some(issue) = store.ready_issue(now)? {
@@ -412,7 +411,13 @@ fn report_one_with_source(
     now: i64,
     source: Option<&str>,
 ) -> anyhow::Result<String> {
-    report_one_attested(store, signal, now, source, shanhaijing::ReleaseRelation::Unknown)
+    report_one_attested(
+        store,
+        signal,
+        now,
+        source,
+        shanhaijing::ReleaseRelation::Unknown,
+    )
 }
 
 fn report_one_attested(
@@ -3011,9 +3016,7 @@ async fn work_once_claimed(
                     &run_id,
                     shanhaijing::RunUpdate {
                         verification_ok: Some(false),
-                        verification_detail: Some(bounded_text(
-                            &secrets.redact(&rejected.message),
-                        )),
+                        verification_detail: Some(bounded_text(&secrets.redact(&rejected.message))),
                         evidence_json: Some(rejected.pack.to_json()),
                         ..Default::default()
                     },
@@ -3801,9 +3804,7 @@ async fn fix_with_limits(
                     &run_id,
                     &shanhaijing::RunUpdate {
                         verification_ok: Some(false),
-                        verification_detail: Some(bounded_text(
-                            &secrets.redact(&rejected.message),
-                        )),
+                        verification_detail: Some(bounded_text(&secrets.redact(&rejected.message))),
                         evidence_json: Some(rejected.pack.to_json()),
                         ..Default::default()
                     },
